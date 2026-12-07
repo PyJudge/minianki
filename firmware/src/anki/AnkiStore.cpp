@@ -585,7 +585,8 @@ bool Store::appendAnswer(const CardRecord& after, const uint8_t rating, const in
 }
 
 bool Store::appendFlag(const int64_t cardId, const bool marked) {
-  // The time lets the merge pick the later side, as Anki's sync does with card mtimes.
+  // The time is kept for the record: as in Anki, a flag change does not move the card's
+  // time, so the merge never lets it win over a change made in Anki (docs/DESIGN.md).
   if (!appendLine('F', seq_ + 1, ",%" PRId64 ",%u,%" PRId64 "\n", cardId, marked ? 1u : 0u, nowMs())) return false;
   saveState();
   return true;

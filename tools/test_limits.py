@@ -12,7 +12,13 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+
+# The simulator reads the time in UTC (no time zone is set on it); Anki here must count
+# days in the same zone, or the two disagree from the day's start hour to that hour UTC.
+os.environ["TZ"] = "UTC"
+time.tzset()
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "addon"))

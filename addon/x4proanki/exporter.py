@@ -15,8 +15,8 @@ from dataclasses import dataclass, field
 
 from . import fmt, fontgen, readerdecks
 from .content import convert_side
-from .media import MediaWriter
-from .merger import CONFIG_KEY, parse_log, pending_count
+from .media import MediaWriter, source_hash
+from .merger import CONFIG_KEY, merged_seq, parse_log, pending_count
 
 
 class ExportError(Exception):
@@ -185,6 +185,9 @@ def _note_mods(col, nids: list[int]) -> tuple[dict[str, int], dict[str, int]]:
 
 
 KEEP_STATE_DAYS = 30
+# Cards a kept export's merge state may record (mod and flag each, in the collection
+# config that AnkiWeb syncs) before the decks are exported again to start it anew.
+MAX_MERGED_CARDS = 5000
 
 
 def forget_old_exports(col, keep: str, state_dir: str | None = None) -> None:
@@ -195,14 +198,17 @@ def forget_old_exports(col, keep: str, state_dir: str | None = None) -> None:
     old = time.time() - KEEP_STATE_DAYS * 86400
     merged = col.get_config(CONFIG_KEY, {}) or {}
     slim = {eid: {"seq": st.get("seq", 0), "merged_at": st.get("merged_at", 0)}
-            for eid, st in merged.items() if eid != keep and st.get("merged_at", 0) < old and len(st) > 2}
+            for eid, st in merged.items()
+            if eid != keep and st.get("merged_at", 0) < old and set(st) - {"seq", "merged_at"}}
     if slim:
         col.set_config(CONFIG_KEY, {**merged, **slim})
     folder = os.path.join(state_dir, "exports") if state_dir else None
     if folder and os.path.isdir(folder):
         for name in os.listdir(folder):
-            path = os.path.join(folder, name)
-            if name != keep + ".json" and name.endswith(".json") and os.path.getmtime(path) < old:
+            path, eid = os.path.join(folder, name), name[:-5]
+            # Last used: its last merge, else (never merged) when it was exported.
+            used = merged[eid].get("merged_at", 0) if eid in merged else os.path.getmtime(path)
+            if eid != keep and name.endswith(".json") and used < old:
                 os.remove(path)
 
 
@@ -241,41 +247,54 @@ def export_needed(col, sd_root: str, state_dir: str, roots: list[int], excluded:
         return ["this computer has no record of the reader's export"]
     if snap.get("converter") != converter_id():
         return ["the add-on changed since the last export"]
+    # The reader's merged logs name the last seq merged; a collection that knows less was
+    # rolled back (a backup restored, a full AnkiWeb download): those reviews are gone
+    # from Anki, so Anki's state goes to the reader, as when every sync exported.
+    on_reader_seq = max((int(n.rsplit("-", 1)[1][:-4]) for n in map(os.path.basename, readerdecks.logs_of(
+        sd_root, export_id)) if n.startswith("reviews.merged-") and n.rsplit("-", 1)[1][:-4].isdigit()), default=0)
+    if on_reader_seq > merged_seq(col, export_id):
+        return ["Anki has fewer of this export's reviews than the reader (collection restored?)"]
 
     reasons = []
     if sorted(roots) != sorted(export.get("roots", [])) or sorted(excluded) != sorted(export.get("excluded", [])):
         reasons.append("decks added to or deleted from the reader")
+    elif readerdecks.deleted_deck_indices(sd_root, export_id):
+        # The reader hides a deck deleted there while this export's logs say so: a deck
+        # checked again in the Sync window comes back only with a new export.
+        reasons.append("decks deleted on the reader were added again")
     _on_reader, tree, above = _reader_tree(col, roots, excluded)
     decks = export.get("decks", [])
+    state = state_of(col, export_id)
     if [d.get("id") for d in decks] != tree:
         reasons.append("decks added, removed or renamed in Anki")
     else:
         today = col.sched.today
         presets = export.get("presets", [])
+        # Today's study counts (what the daily limits leave): as exported, plus what merges
+        # added (merger: "studied"); otherwise changed in Anki (studied there, Custom study
+        # extending a limit). On a new day both start from 0.
+        added = state.get("studied") or {}
+        added = added.get("decks", {}) if added.get("day") == today else {}
+        same_day = export.get("today") == today
+        options_changed = counts_changed = False
         for did, d in zip(tree, decks):
             deck = col.decks.get(did)
             preset = presets[d["preset"]] if 0 <= d.get("preset", -1) < len(presets) else None
-            if (deck["name"] != d.get("name")
-                    or not _json_same(fmt.deck_preset_json(col, deck), preset)
-                    or not _json_same(_deck_limits(deck, today), {k: d.get(k) for k in _deck_limits(deck, today)})):
-                reasons.append("deck names or options changed")
-                break
-    # Today's study counts (they set what the daily limits leave): as exported, plus what
-    # merges added (merger: "studied"); otherwise changed in Anki (studied there, Custom
-    # study extending a limit). On a new day both start from 0.
-    if [d.get("id") for d in decks] == tree:
-        today = col.sched.today
-        added = state_of(col, export_id).get("studied") or {}
-        added = added.get("decks", {}) if added.get("day") == today else {}
-        same_day = export.get("today") == today
-        for did, d in zip(tree, decks):
-            deck = col.decks.get(did)
+            limits = _deck_limits(deck, today)
+            exported = {k: d.get(k) for k in limits}
+            if not same_day:  # the reader uses "today only" limits on the export's day only
+                exported.update(new_limit_today=None, rev_limit_today=None)
+            options_changed |= (deck["name"] != d.get("name")
+                                or not _json_same(fmt.deck_preset_json(col, deck), preset)
+                                or not _json_same(limits, exported))
             base = [d.get("new_done", 0), d.get("rev_done", 0)] if same_day else [0, 0]
             plus = added.get(str(did), [0, 0])
-            if [_studied_today(deck, "newToday", today), _studied_today(deck, "revToday", today)] != \
-                    [base[0] + plus[0], base[1] + plus[1]]:
-                reasons.append("today's study counts changed in Anki")
-                break
+            counts_changed |= [_studied_today(deck, "newToday", today), _studied_today(deck, "revToday", today)] != \
+                [base[0] + plus[0], base[1] + plus[1]]
+        if options_changed:
+            reasons.append("deck names or options changed")
+        if counts_changed:
+            reasons.append("today's study counts changed in Anki")
     settings = {**fmt.cutoff_json(col), "learn_ahead_secs": col.get_config("collapseTime", 1200),
                 "new_ignores_review_limit": bool(col.get_config("newCardsIgnoreReviewLimit", False)),
                 "apply_all_parent_limits": bool(col.get_config("applyAllParentLimits", False))}
@@ -284,7 +303,8 @@ def export_needed(col, sd_root: str, state_dir: str, roots: list[int], excluded:
 
     # Cards: changed in Anki since the export or the last merge (mod), added, or gone
     # other than by a note deleted on the reader.
-    state = state_of(col, export_id)
+    if len(state.get("mods", {})) > MAX_MERGED_CARDS:
+        reasons.append("many cards merged since the export (its merge record starts again)")
     if state.get("anki_kept"):
         reasons.append(f"{len(state['anki_kept'])} cards changed both in Anki and on the reader (Anki's kept)")
     snap_cards, mods = snap.get("cards", {}), state.get("mods", {})
@@ -318,10 +338,10 @@ def export_needed(col, sd_root: str, state_dir: str, roots: list[int], excluded:
     edited = sum(1 for nid, mod in notes.items() if known_notes.get(nid) != mod)
     if edited:
         reasons.append(f"{edited} notes added or edited in Anki")
-    if note_types != snap.get("notetypes", {}):
+    # Note types of the notes still there (a type whose last note the reader deleted is no news).
+    if any(snap.get("notetypes", {}).get(m) != mod for m, mod in note_types.items()):
         reasons.append("note types (templates or styling) edited in Anki")
     # Images: replaced under the same name, or added since (missing at the export).
-    from .media import source_hash
     media_dir = col.media.dir()
     images = sum(1 for name, h in (snap.get("media") or {}).items() if source_hash(media_dir, name) != h)
     if images:

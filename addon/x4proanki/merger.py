@@ -1,4 +1,4 @@
-"""Merge the reader's reviews.log into the collection (docs/DESIGN.md section 4).
+"""Merge the reader's reviews.log into the collection (docs/DESIGN.md section 6).
 
 Anki's own sync rule, with the export as the last sync:
 1. entries already merged (by export id and seq) are skipped;
@@ -6,7 +6,8 @@ Anki's own sync rule, with the export as the last sync:
 3. card not changed in Anki since the export (or last merge) -> the reader's state;
 4. card changed on both sides -> the side with the later modification time wins;
 5. notes deleted on the reader are deleted in Anki after their reviews are added.
-Then the add-on exports again, so the reader gets Anki's side.
+Then the add-on exports again when Anki has something new for the reader
+(exporter.export_needed), so the reader gets Anki's side.
 """
 
 from __future__ import annotations
@@ -43,7 +44,20 @@ class MergeReport:
     reviews: int = 0
     flags: int = 0
     notes: list[str] = field(default_factory=list)
-    resent_because: list[str] = field(default_factory=list)  # why the decks were made again (export_needed)
+
+
+@dataclass
+class _Planned:
+    """What the merge does with one card of the reader's log."""
+    cid: int
+    kind: str  # "apply": the reader's card wins; "history": Anki's; "gone": deleted in Anki
+    rows: list  # the reader's reviews, for the revlog
+    leeched: bool = False
+    final: object = None  # apply: the reader's card after its last answer (None: only its flag changed)
+    flag: int | None = None  # apply: the flag the card ends with
+    did: int | None = None  # apply: the reader's deck (as exported), if it still exists
+    mtime: int | None = None  # apply: the reader's last answer time
+    flag_logged: bool = False  # apply: the log changed the flag
 
 
 @dataclass
@@ -231,7 +245,7 @@ def _unburied_queue(a) -> int:
         return a.queue
     if a.ctype in (1, 3):  # learning, relearning: intraday when due is a time
         return 1 if a.due > 1_000_000_000 else 3
-    return {0: 0, 2: 2}.get(a.ctype, a.queue)
+    return 0 if a.ctype == 0 else 2  # new; review (as the reader's restoreBuried)
 
 
 def merge_log(col, sd_root: str, state_dir: str, before_write=None) -> MergeReport:
@@ -253,8 +267,14 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None) -> MergeRepo
         # Every answer was undone, or only decks were deleted: retire the log so the next
         # export is not blocked, named by its last seq (X and U lines count) so a second
         # such log of the export never replaces the first (its X lines keep decks deleted).
-        os.replace(log_path, os.path.join(sd_root, fmt.SD_DIR,
-                                          f"reviews.merged-{export_id or 'empty'}-{_last_seq(log_path)}.log"))
+        last = _last_seq(log_path)
+        if export_id:  # recorded as merged, as the log's name says (exporter.export_needed compares them)
+            merged = col.get_config(CONFIG_KEY, {}) or {}
+            st = merged.get(export_id, {"seq": 0})
+            if last > st.get("seq", 0):
+                merged[export_id] = {**st, "seq": last, "merged_at": int(time.time())}
+                col.set_config(CONFIG_KEY, merged)
+        os.replace(log_path, os.path.join(sd_root, fmt.SD_DIR, f"reviews.merged-{export_id or 'empty'}-{last}.log"))
         return rep
     snap_path = os.path.join(state_dir, "exports", export_id + ".json")
     if os.path.exists(snap_path):
@@ -286,7 +306,10 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None) -> MergeRepo
         delete_entries = [de for de in delete_entries if not any(
             deck_of.get(c) in gone for c in col.db.list("select id from cards where nid = ?", de.nid))]
     merged = col.get_config(CONFIG_KEY, {}) or {}
-    state = dict(merged.get(export_id, {"seq": 0, "mods": {}}))
+    # Missing parts (a state trimmed by exporter.forget_old_exports) start empty. "cards"
+    # (the per-card states of add-ons before 1.0.1) is no longer read: dropped.
+    state = {"seq": 0, "mods": {}, "flags": {}, **merged.get(export_id, {})}
+    state.pop("cards", None)
     state["log_seq"] = log_seq  # the whole log's last seq, written as merged by _write
     done_seq = merged_seq(col, export_id)
     # Studied today, as Anki counts an answer (rslib/src/scheduler/answering/mod.rs
@@ -298,7 +321,7 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None) -> MergeRepo
     # already holds the last answer: a best guess then.
     day_start_ms = (col.sched.day_cutoff - 86400) * 1000
     reader_queue: dict[int, int | None] = {}
-    answered_from: dict[int, list[tuple[int | None, int]]] = {}  # cid -> [(queue, taken_ms)] to count
+    answered_from: dict[int, list[tuple[int | None, int, int]]] = {}  # cid -> [(queue, taken_ms, at_ms)] today
     by_card: dict[int, list[LogEntry]] = {}
     for e in entries:
         if e.cid not in reader_queue:
@@ -310,64 +333,56 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None) -> MergeRepo
         else:
             by_card.setdefault(e.cid, []).append(e)
             if e.answered_ms >= day_start_ms:
-                answered_from.setdefault(e.cid, []).append((reader_queue[e.cid], e.taken_ms))
+                answered_from.setdefault(e.cid, []).append((reader_queue[e.cid], e.taken_ms, e.answered_ms))
         reader_queue[e.cid] = e.card.queue
     last_flag = {fe.cid: fe for fe in flag_entries if fe.seq > done_seq}
 
     # Anki's sync rule (rslib/src/sync/collection/chunks.rs, apply_chunk): review
     # history is joined; a card changed on one side only takes that side's state;
     # a card changed on both sides takes the whole card with the later modification
-    # time. "Changed in Anki" = its mod differs from the last export or merge. On the
-    # reader a card changes by an answer or a flag change.
-    plan: list[tuple] = []
+    # time. "Changed in Anki" = its mod or its flag differs from the last export or
+    # merge (a flag change leaves mod as it is in Anki). On the reader only an answer
+    # sets the card's time.
+    plan: list[_Planned] = []
     studied: dict[int, list[int]] = {}  # home deck -> [new, review, ms]
     for cid in list(by_card) + [c for c in last_flag if c not in by_card]:
         ents = by_card.get(cid, [])
         fe = last_flag.get(cid)
-        snap_card = snap_cards.get(str(cid), {})
+        rows = _reader_rows(ents)
         if not col.db.scalar("select 1 from cards where id = ?", cid):
             # Deleted in Anki: its reviews still join the history, as Anki's sync adds
             # revlog rows whatever happened to the card (chunks.rs merge_revlog).
             rep.deleted += 1
             rep.reviews += len(ents)
-            plan.append((cid, "gone", _reader_rows(ents), None, False, None))
+            plan.append(_Planned(cid, "gone", rows))
             answered_from.pop(cid, None)
             continue
         rep.reviews += len(ents)
         if str(cid) not in snap_cards and str(cid) not in state["mods"]:
             raise RuntimeError(f"Card {cid} is not part of export {export_id}.")
         card = col.get_card(cid)
-        # The reader's card time: its last answer. A flag change does not count, as in
-        # Anki, where setting a flag leaves the card's mod as it is (card/mod.rs
-        # set_card_flag): it cannot win over a change made in Anki.
+        known_mod, known_flag = _known(state, snap_cards, cid)
+        changed_in_anki = card.mod != known_mod or (known_flag is not None and card.user_flag() != known_flag)
         reader_mtime = max(e.answered_ms for e in ents) // 1000 if ents else None
-        # The flag Anki had when exported or last merged: a flag change does not touch
-        # mod in Anki (only usn), so it is compared on its own.
-        known_flag = state.get("flags", {}).get(str(cid), snap_card.get("flag"))
-        changed_in_anki = card.mod != state["mods"].get(str(cid), snap_card.get("mod")) or (
-            known_flag is not None and card.user_flag() != known_flag)
         leeched = any(e.revlog[4] for e in ents)  # a note change in Anki: tagged whichever card wins
-        reader_did = snap_card.get("did")
-        target = col.decks.get(reader_did, default=False) if reader_did else None
-        reader_did = reader_did if target and not target.get("dyn") else None
         if not changed_in_anki or (reader_mtime is not None and card.mod < reader_mtime):
-            if ents:
-                final = ents[-1].card
-            else:  # only the flag changed on the reader: its card is as last exported or merged
-                final = fmt.akcard_from_bytes(bytes.fromhex(
-                    state.get("cards", {}).get(str(cid)) or snap_card["rec"]))
-            # The reader's whole card wins, as in Anki's sync: also its flag, its deck (the
-            # reader never moves cards: the exported one) and its modification time (the
-            # last answer; unchanged when only its flag changed).
-            reader_flag = (1 if fe.marked else 0) if fe is not None else known_flag
-            mtime = reader_mtime if reader_mtime is not None else card.mod
-            plan.append((cid, "apply", _reader_rows(ents), final, leeched, (fe, reader_flag, reader_did, mtime)))
-            home = reader_did or card.odid or card.did
+            # The reader's whole card wins, as in Anki's sync: its schedule, flag, deck (the
+            # reader never moves cards: the exported one) and modification time (its last
+            # answer). Only a flag changed: Anki's card is the reader's but for the flag.
+            did = snap_cards.get(str(cid), {}).get("did")
+            deck = col.decks.get(did, default=False) if did else None
+            p = _Planned(cid, "apply", rows, leeched,
+                         final=ents[-1].card if ents else None,
+                         flag=(1 if fe.marked else 0) if fe is not None else known_flag,
+                         did=did if deck and not deck.get("dyn") else None,
+                         mtime=reader_mtime, flag_logged=fe is not None)
+            home = (p.did if ents else None) or card.odid or card.did
         else:
-            plan.append((cid, "history", _reader_rows(ents), None, leeched, None))
+            p = _Planned(cid, "history", rows, leeched)
             home = card.odid or card.did
+        plan.append(p)
         # Counted where the card is after the merge, as Anki counts an answer in the card's deck.
-        for queue, taken_ms in answered_from.get(cid, []):
+        for queue, taken_ms, _at in answered_from.get(cid, []):
             d = studied.setdefault(home, [0, 0, 0])
             d[0] += queue == 0
             d[1] += queue in (2, 3)
@@ -388,11 +403,11 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None) -> MergeRepo
 
     # The reader's queue after its last answer, for the next merge of this export.
     state.setdefault("rq", {}).update({str(c): q for c, q in reader_queue.items() if q is not None})
-    if before_write is not None and (plan or flag_entries or delete_nids):
+    if before_write is not None and (plan or delete_nids):
         before_write()
     try:
         _write(col, sd_root, export_id, log_path, plan, delete_nids, merged, state, rep, studied,
-               {c: [q for q, _ms in qs] for c, qs in answered_from.items()}, set(snap_cards), snap.get("notes", {}))
+               answered_from, snap)
     except Exception as e:
         raise MergeWriteError(str(e)) from e
     return rep
@@ -403,17 +418,20 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None) -> MergeRepo
 _GATHER_ORD = {1: 0, 4: 0, 3: 1, 2: 2, 0: 3}  # learn/preview, day learn, review, new
 
 
-def _bury_siblings(col, answered_today: dict[int, list[int | None]]) -> list[int]:
+def _siblings_to_bury(col, answered_today: dict[int, list[tuple]], skip_notes: set[int]) -> dict[int, int]:
     """Anki's "bury siblings" for the reader's answers of today, as Anki does when
     answering (rslib scheduler/answering/mod.rs maybe_bury_siblings): the deck options'
     bury settings, siblings in the new, review and day-learn queues (storage/card/
-    siblings_for_bury.sql), buried until the next day (BurySched, queue -2). Cards the
-    reader answered are not buried: their answer stands. Returns the buried cards."""
-    out: set[int] = set()
-    for cid, queues in answered_today.items():
+    siblings_for_bury.sql). Cards the reader answered are not buried: their answer
+    stands; nor notes deleted on the reader. Returns sibling -> the answer time (s)
+    that buries it."""
+    out: dict[int, int] = {}
+    for cid, answers in answered_today.items():
         card = col.get_card(cid)
+        if card.nid in skip_notes:
+            continue
         conf = col.decks.config_dict_for_deck_id(card.odid or card.did)
-        for q in queues:
+        for q, _taken, at_ms in answers:
             order = _GATHER_ORD.get(q)
             if order is None:
                 continue
@@ -421,61 +439,70 @@ def _bury_siblings(col, answered_today: dict[int, list[int | None]]) -> list[int
                 ([2] if conf["rev"].get("bury") and order <= 2 else []) + \
                 ([3] if conf.get("buryInterdayLearning") and order <= 1 else [])
             if wanted:
-                out.update(col.db.list(f"select id from cards where nid = ? and id != ? and queue in "
-                                       f"({','.join(map(str, wanted))})", card.nid, cid))
-    out -= set(answered_today)
-    if out:
-        col.sched.bury_cards(sorted(out), manual=False)
-    return sorted(out)
+                for sid in col.db.list(f"select id from cards where nid = ? and id != ? and queue in "
+                                       f"({','.join(map(str, wanted))})", card.nid, cid):
+                    out[sid] = max(out.get(sid, 0), at_ms // 1000)
+    return {sid: at for sid, at in out.items() if sid not in answered_today}
+
+
+def _known(state: dict, snap_cards: dict, cid: int) -> tuple[int | None, int | None]:
+    """(mod, flag) of a card as last exported or merged: what "changed in Anki" compares to."""
+    snap_card = snap_cards.get(str(cid), {})
+    return state["mods"].get(str(cid), snap_card.get("mod")), state["flags"].get(str(cid), snap_card.get("flag"))
+
+
+def _remember(col, state: dict, cid: int) -> None:
+    """Records the card's mod and flag as merged: not a change made in Anki."""
+    card = col.get_card(cid)
+    state["mods"][str(cid)] = card.mod
+    state["flags"][str(cid)] = card.user_flag()
 
 
 def _write(col, sd_root, export_id, log_path, plan, delete_nids, merged, state, rep, studied,
-           answered_today, exported, known_notes) -> None:
+           answered_today, snap) -> None:
+    snap_cards, known_notes = snap["cards"], snap.get("notes", {})
     taken_home = 0
     moved = 0
-    for cid, kind, rows, final, leeched, reader in plan:
-        for row in rows:
-            _insert_revlog(col, cid, *row)
-        if kind == "gone":
+    for p in plan:
+        for row in p.rows:
+            _insert_revlog(col, p.cid, *row)
+        if p.kind == "gone":
             continue
-        card = col.get_card(cid)
-        if leeched:
+        card = col.get_card(p.cid)
+        if p.leeched:
             note = card.note()
             unchanged = note.mod == state.get("notes", {}).get(str(note.id), known_notes.get(str(note.id)))
             note.add_tag("leech")
-            note.flush()
+            col.update_note(note, skip_undo_entry=True)
             if unchanged:  # the tag alone is no news for the reader; an edit made in Anki still is
                 state.setdefault("notes", {})[str(note.id)] = col.db.scalar("select mod from notes where id = ?",
                                                                             note.id)
-        if kind == "apply":
-            fe, reader_flag, reader_did, mtime = reader
-            if card.odid:
-                # Moved into a filtered deck after the export: back home with the new schedule.
-                card.did, card.odid, card.odue = card.odid, 0, 0
-                taken_home += 1
-            if reader_did and card.did != reader_did:
-                card.did = reader_did  # moved in Anki before the reader's later answer
-                moved += 1
-            fmt.apply_akcard_to_card(final, card)
-            col.update_card(card, skip_undo_entry=True)
-            if reader_flag is not None and col.get_card(cid).user_flag() != reader_flag:
-                col.set_user_flag_for_cards(reader_flag, [cid])
-            # The winning card keeps its own modification time, as Anki's sync writes the
-            # incoming card as it is (chunks.rs); update_card stamped the time of the merge.
-            col.db.execute("update cards set mod = ? where id = ?", mtime, cid)
-            if fe is not None:
-                rep.flags += 1
+        if p.kind == "apply":
+            if p.final is not None:  # answered on the reader: its schedule, deck and time
+                if card.odid:
+                    # Moved into a filtered deck after the export: back home with the new schedule.
+                    card.did, card.odid, card.odue = card.odid, 0, 0
+                    taken_home += 1
+                if p.did and card.did != p.did:
+                    card.did = p.did  # moved in Anki before the reader's later answer
+                    moved += 1
+                fmt.apply_akcard_to_card(p.final, card)
+                col.update_card(card, skip_undo_entry=True)
+            if p.flag is not None and col.get_card(p.cid).user_flag() != p.flag:
+                col.set_user_flag_for_cards(p.flag, [p.cid])  # leaves mod as it is, as in Anki
+            if p.mtime is not None:
+                # The winning card keeps its own modification time, as Anki's sync writes the
+                # incoming card as it is (chunks.rs); update_card stamped the time of the merge.
+                col.db.execute("update cards set mod = ? where id = ?", p.mtime, p.cid)
+            rep.flags += p.flag_logged
             rep.applied += 1
         else:
             rep.revlog_only += 1  # Anki's state is newer: kept as is, as Anki's sync does
             # The reader still has its own state: export_needed() sends Anki's.
             kept = state.setdefault("anki_kept", [])
-            if str(cid) not in kept:
-                kept.append(str(cid))
-        after = col.get_card(cid)
-        state["mods"][str(cid)] = after.mod
-        state.setdefault("flags", {})[str(cid)] = after.user_flag()
-        state.setdefault("cards", {})[str(cid)] = fmt.akcard_bytes(fmt.akcard_from_card(after)).hex()
+            if str(p.cid) not in kept:
+                kept.append(str(p.cid))
+        _remember(col, state, p.cid)
 
     if taken_home:
         rep.notes.append(f"{taken_home} cards were taken out of filtered decks to get the reader's schedule.")
@@ -497,16 +524,24 @@ def _write(col, sd_root, export_id, log_path, plan, delete_nids, merged, state, 
             added["decks"][str(d)] = [n + new, r + review]
     state["studied"] = added
 
-    # The reader hides these siblings today too (its state.json): not a change made in Anki.
-    # Recorded as merged, so a later merge of this export starts from them buried.
-    buried = _bury_siblings(col, {c: q for c, q in answered_today.items() if
-                                  col.db.scalar("select 1 from cards where id = ?", c)})
-    for sid in buried:
-        if str(sid) in exported or str(sid) in state["mods"]:
-            after = col.get_card(sid)
-            state["mods"][str(sid)] = after.mod
-            state.setdefault("flags", {})[str(sid)] = after.user_flag()
-            state.setdefault("cards", {})[str(sid)] = fmt.akcard_bytes(fmt.akcard_from_card(after)).hex()
+    # Buried until the next day (BurySched, queue -2). The reader buried these siblings
+    # when answering (it hides them today, state.json): a change on the reader's side at
+    # that answer's time, so Anki's sync rule applies to each. Changed in Anki later: it
+    # keeps Anki's state. Unchanged in Anki: recorded as merged (no news for the reader).
+    # Changed in Anki before the answer: buried, and goes back to the reader
+    # (export_needed sees its new mod).
+    buried = []
+    for sid, at in _siblings_to_bury(col, answered_today, set(delete_nids)).items():
+        card = col.get_card(sid)
+        known_mod, known_flag = _known(state, snap_cards, sid)
+        unchanged = card.mod == known_mod and (known_flag is None or card.user_flag() == known_flag)
+        if not unchanged and card.mod >= at:
+            continue
+        col.sched.bury_cards([sid], manual=False)
+        col.db.execute("update cards set mod = ? where id = ?", at, sid)  # buried at the answer, as in Anki
+        buried.append(sid)
+        if unchanged and (str(sid) in snap_cards or str(sid) in state["mods"]):
+            _remember(col, state, sid)
     if buried:
         rep.notes.append(f"{len(buried)} sibling cards of notes answered on the reader today are buried until "
                          "tomorrow, as Anki does when answering.")

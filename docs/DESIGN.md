@@ -58,7 +58,8 @@ X3·X4(ESP32-C3, PSRAM 없음, 버튼만, 펌웨어 하나 `default`가 켤 때 
 
 - `A,export_id,seq,card_id,rating,answered_at_ms,taken_ms,<답한 뒤 카드 필드 14개>,<revlog 필드 5개>`:
   답변 하나. rating은 1(Again) 또는 3(Good)
-- `F,export_id,seq,card_id,0|1,answered_ms`: 깃발 끄기·켜기와 그 시각(병합 때 나중에 바뀐 쪽을 고르는 데 씀. 시각이 없는 옛 줄도 읽음)
+- `F,export_id,seq,card_id,0|1,answered_ms`: 깃발 끄기·켜기와 그 시각(기록용. Anki처럼 깃발 변경은 카드 시각을 바꾸지 않으므로
+  병합 때 쪽을 고르는 데 쓰지 않음. 시각이 없는 옛 줄도 읽음)
 - `D,export_id,seq,note_id,deleted_ms`: 노트 삭제(공부 화면 메뉴의 `Delete note`, Anki의 Delete Note처럼 노트와 그 카드 전부).
   기기는 그 카드들의 `cards.bin` 깃발 칸에 삭제 표시(2)를 하고 대기열·덱 숫자·New and missed에서 뺌
 - `U,export_id,seq`: 그 seq의 답변 또는 노트 삭제를 되돌림(병합 때 없는 것으로 취급)
@@ -262,7 +263,15 @@ Anki 동기화와 같은 규칙을 씀(`rslib/src/sync/collection/chunks.rs`의 
    오늘 공부 수(새·복습, Custom study로 음수일 수 있음)가 "내보낼 때 값(같은 날일 때) + 병합이 더한 값(병합 상태의 `studied`, 그 덱과 아래 덱에서 더한 것,
    Anki처럼 상위 덱에도 더함)"과 다름(Anki에서 다른 하위 덱을 공부해 상위 덱 수가 바뀜, Custom study로 오늘 한도를 늘림) / 카드에 쓰인 그림 파일의 내용 해시(SHA-1)가 내보낼 때(기록의
    `media`)와 다름(같은 이름으로 바꾼 그림, 내보낼 때 없다가 생긴 그림). 해시는 매번 새로 계산함(미디어 778 MB에 약 1.3초).
-   다시 만들면 결과창에 그 이유를 적음. 프리셋은 덱의 목표 기억률("This deck", 덱의 `desiredRetention` 백분율)이
+   기기에서 지운 덱(`X` 줄)이 이 내보내기의 로그에 있음(기기는 그 로그가 있는 동안 그 덱을 숨기므로, 동기화 창에서 다시 고른
+   덱은 새 내보내기로만 돌아옴) / "오늘만" 한도는 내보낸 날과 오늘이 같을 때만 비교(기기는 다른 날 그 한도를 쓰지 않음) /
+   노트 유형은 남은 노트의 것만 비교(기기에서 어떤 유형의 마지막 노트를 지운 것은 변경이 아님) / 컬렉션이 되돌아감: 기기의
+   병합 로그 이름(`reviews.merged-<id>-<seq>`)의 seq가 컬렉션에 적힌 병합 seq보다 큼(백업 복원·AnkiWeb 전체 받기. 그 복습은
+   Anki에서 사라졌으므로 Anki 상태를 보냄, 매번 내보내던 때와 같은 결과. 모든 답을 되돌린 로그도 그 seq를 적어 둠) / 병합
+   상태에 적힌 카드가 `MAX_MERGED_CARDS`(5000)를 넘음(컬렉션 설정이 끝없이 커지지 않게 새 내보내기로 다시 시작).
+   다시 만들면 결과창에 그 이유를 적음. 판단은 병합과 같은 백그라운드 작업에서 함(그림 해시 동안 Anki 화면이 멈추지 않게).
+   Wi-Fi 작업 폴더는 기기의 내보내기를 새로 받을 때(다른 컴퓨터·SD 카드로 내보낸 것) 이 폴더의 글꼴·실행 파일도 지움:
+   덱을 그대로 두는 동기화가 다른 내보내기의 글꼴을 보내지 않게. 프리셋은 덱의 목표 기억률("This deck", 덱의 `desiredRetention` 백분율)이
    있으면 그 값으로 바꾼 것을 따로 보냄(Anki가 `home_deck.effective_desired_retention`으로 답하는 것과 같음).
    **지난 내보내기 기록 정리** (`exporter.forget_old_exports`): 내보낼 때마다, 30일 넘게 병합되지 않은 다른 내보내기의
    병합 상태는 마지막 seq만 남기고(두 번 더하지 않게 하는 것은 seq뿐) 그 기록 파일(`exports/<id>.json`)은 지움. 병합
@@ -281,11 +290,14 @@ Anki 동기화와 같은 규칙을 씀(`rslib/src/sync/collection/chunks.rs`의 
    새 로그를 시작함), 없으면 내보낼 때 상태. 9처럼 기기 파일로 대신한 경우 첫 답의 큐는 추정임. 그래서 PC
    Anki의 하루 한도가 기기에서 공부한 만큼 줄어듦. 결과창 `Counted as studied today…`에 그 수를 보임
 
-11-1. **형제 카드 묻기**: 기기에서 오늘 답한 카드의 형제를 Anki가 답할 때처럼 묻음(`merger._bury_siblings`, rslib
+11-1. **형제 카드 묻기**: 기기에서 오늘 답한 카드의 형제를 Anki가 답할 때처럼 묻음(`merger._siblings_to_bury`, rslib
    `scheduler/answering/mod.rs` `maybe_bury_siblings`). 그 카드 덱 옵션의 bury_new·bury_rev·buryInterdayLearning을 따르고,
    답이 시작한 큐보다 먼저 모으는 큐는 빼며(`exclude_earlier_gathered_queues`: 새 카드에 답하면 새 형제만), 대상은 새·복습·
-   day-learn 큐의 형제(`siblings_for_bury.sql`). 형제 묻힘(-2)이라 Anki가 다음 날 풂. 기기에서 답한 형제는 묻지 않음. 기기도
-   그 노트를 오늘 숨기므로(state.json `buried`) 묻은 카드의 `mod`를 병합 상태에 적어 Anki 쪽 변경으로 치지 않음
+   day-learn 큐의 형제(`siblings_for_bury.sql`). 형제 묻힘(-2)이라 Anki가 다음 날 풂. 기기에서 답한 형제와 기기에서 지운
+   노트는 묻지 않음. 묻기는 그 답의 시각에 기기 쪽에서 일어난 카드 변경으로 보고 위 규칙을 그대로 씀: Anki에서 그 뒤에
+   바뀐 형제는 Anki 상태를 남기고(묻지 않음), 묻은 형제의 `mod`는 그 답의 시각. Anki에서 안 바뀐 형제는 기기도 오늘
+   숨기므로(state.json `buried`) 병합 상태에 적어 Anki 쪽 변경으로 치지 않음. Anki에서 그 전에 바뀐 형제는 묻은 뒤 다시
+   내보냄
 12. **기기에서 지운 덱**: 그 덱(과 하위 덱) 카드의 아직 병합하지 않은 `A`·`F`·`D` 줄은 버림(지울 때 기기가 그 수를
    알리고 물었음). 그 노트의 카드가 하나라도 지운 덱에 있으면 `D`도 버림. 버린 줄까지 병합한 것으로 셈(마지막 seq)
 13. **리더기에 있는 덱** (`readerdecks.py`): 덱마다 자기 또는 가장 가까운 위 덱이 `roots`·`excluded` 중 어디에 있는지로 정함

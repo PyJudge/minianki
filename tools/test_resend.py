@@ -485,6 +485,166 @@ def main() -> int:
           "old export's state shrinks to its seq, snapshot removed", st[old_id])
     check(os.path.exists(os.path.join(s.state, "exports", s.rep.export_id + ".json")), "current snapshot kept")
 
+    # 21. Second review round (2026-12-08).
+    # A reader not synced for KEEP_STATE_DAYS while another reader got exports: its
+    # trimmed state still merges (the reader's cards.bin stands in for the snapshot).
+    s = Setup()
+    s.reader_answers([s.cids[0]])
+    s.merge()
+    merged = s.col.get_config(CONFIG_KEY)
+    merged[s.rep.export_id]["merged_at"] = int(time.time()) - (KEEP_STATE_DAYS + 1) * 86400
+    s.col.set_config(CONFIG_KEY, merged)
+    export_decks(s.col, [s.did], os.path.join(s.tmp, "sd2"), s.state)  # the other reader
+    s.reader_answers([s.cids[1]])
+    try:
+        rep = s.merge()
+        ok_merge = rep.reviews == 1
+    except Exception as e:  # noqa: BLE001
+        rep, ok_merge = e, False
+    check(ok_merge, "trimmed export of a reader left unsynced still merges", rep)
+    # A snapshot goes by its export's last merge, not by when it was exported.
+    s = Setup()
+    s.reader_answers([s.cids[0]])
+    s.merge()  # merged now
+    snap = os.path.join(s.state, "exports", s.rep.export_id + ".json")
+    os.utime(snap, (time.time() - (KEEP_STATE_DAYS + 1) * 86400,) * 2)  # exported long ago
+    export_decks(s.col, [s.did], os.path.join(s.tmp, "sd2"), s.state)
+    check(os.path.exists(snap) and s.why() == [], "recently merged export keeps its snapshot", s.why())
+
+    # A sibling buried by the merge after Anki changed it: the change still goes out.
+    s = two_sided(bury_new=True)
+    s.col.sched.reposition_new_cards([s.cids[1]], starting_from=1000, step_size=1, randomize=False,
+                                     shift_existing=False)
+    s.reader_answers([s.cids[0]])
+    s.merge()
+    why = s.why()
+    check(s.col.get_card(s.cids[1]).queue == -2 and any("cards added or changed" in w for w in why),
+          "sibling repositioned in Anki, then buried: still sent", why)
+    s = two_sided(bury_new=True)
+    s.col.set_user_flag_for_cards(3, [s.cids[1]])
+    s.reader_answers([s.cids[0]])
+    s.merge()
+    why = s.why()
+    check(any("flags changed" in w for w in why), "sibling flagged in Anki, then buried: still sent", why)
+
+    # Only a flag changed on the reader: the schedule is left alone. Here the sibling the
+    # merge buried yesterday was unburied by Anki at the day rollover (which leaves mod
+    # as it is, rslib bury_and_suspend.rs unbury_on_day_rollover): it stays unburied.
+    s = two_sided(bury_new=True)
+    s.reader_answers([s.cids[0]])
+    s.merge()
+    mod = s.col.get_card(s.cids[1]).mod
+    s.col.db.execute("update cards set queue = 0 where id = ?", s.cids[1])  # the rollover's unbury
+    s.reader_answers([], extra="F,{id},{seq}," + str(s.cids[1]) + ",1," + str(int(time.time() * 1000)) + "\n")
+    s.merge()
+    c = s.col.get_card(s.cids[1])
+    check(c.queue == 0 and c.user_flag() == 1 and c.mod == mod, "flag-only merge leaves the schedule as it is",
+          (c.queue, c.user_flag(), c.mod == mod))
+
+    # The collection rolled back after a merge (a backup restored): the reader's merged
+    # log names a seq Anki no longer has, so Anki's state goes back to the reader.
+    import shutil
+    s = Setup()
+    s.col.close()
+    shutil.copy(os.path.join(s.tmp, "c.anki2"), os.path.join(s.tmp, "before.anki2"))
+    from anki.collection import Collection
+    s.col = Collection(os.path.join(s.tmp, "c.anki2"))
+    s.reader_answers([s.cids[0], s.cids[1]])
+    s.merge()
+    check(s.why() == [], "after the merge: nothing to send", s.why())
+    s.col.close()
+    shutil.copy(os.path.join(s.tmp, "before.anki2"), os.path.join(s.tmp, "c.anki2"))
+    s.col = Collection(os.path.join(s.tmp, "c.anki2"))
+    why = s.why()
+    check(any("collection restored" in w for w in why), "collection restored from before the merge: sent again", why)
+    # Every answer undone on the reader: the log is retired with its seq recorded, no resend.
+    s = Setup()
+    s.reader_answers([s.cids[0]], extra="U,{id},1\n")
+    rep = s.merge()
+    check(s.why() == [], "all answers undone on the reader: not sent again", (rep.notes, s.why()))
+    # A kept export's merge record is bounded: past MAX_MERGED_CARDS the decks go out again.
+    import x4proanki.exporter as exporter_mod
+    s = Setup()
+    s.reader_answers([s.cids[0], s.cids[1]])
+    s.merge()
+    limit = exporter_mod.MAX_MERGED_CARDS
+    exporter_mod.MAX_MERGED_CARDS = 1
+    why = s.why()
+    exporter_mod.MAX_MERGED_CARDS = limit
+    check(any("merge record starts again" in w for w in why), "merge record past its bound: sent again", why)
+
+    # 22. Third review round (agy, 2026-12-08).
+    # F2) A deck deleted on the reader (an X line), checked again in the Sync window: the
+    #     reader hides it while that log is there, so the decks go out again.
+    from x4proanki import readerdecks
+    s = Setup()
+    s.reader_answers([], extra="X,{id},{seq},0," + str(int(time.time() * 1000)) + "\n")
+    rd = readerdecks.read(s.col, s.sd)
+    readerdecks.add(s.col, rd, s.did)  # checked again in the Sync window
+    s.merge()
+    why = export_needed(s.col, s.sd, s.state, rd.roots, rd.excluded)
+    check(any("deleted on the reader" in w for w in why), "deck deleted on the reader, added again: sent", why)
+
+    # F3) "Today only" limits are compared on the export's day only: set again the next
+    #     day to the same value, it still goes out (the reader drops an old day's limit).
+    s = Setup()
+    d = s.col.decks.get(s.did)
+    d["newLimitToday"] = {"limit": 50, "today": s.col.sched.today}
+    s.col.decks.save(d)
+    time.sleep(1.1)
+    s.export()
+    path = os.path.join(s.sd, "anki", "export.json")
+    ex = json.load(open(path))
+    ex["today"] -= 1  # exported yesterday, with yesterday's "today only" limit 50
+    json.dump(ex, open(path, "w"))
+    snap = os.path.join(s.state, "exports", s.rep.export_id + ".json")
+    sj = json.load(open(snap))
+    sj["export"]["today"] -= 1
+    json.dump(sj, open(snap, "w"))
+    why = s.why()
+    check(any("options" in w for w in why), "today-only limit set again the next day: sent", why)
+
+    # F4) The reader deletes the last note of a note type: not a note type change.
+    s = Setup(n=1)
+    m = s.col.models.by_name("Cloze")
+    note = s.col.new_note(m)
+    note["Text"] = "{{c1::x}}"
+    s.col.add_note(note, s.did)
+    time.sleep(1.1)
+    s.export()
+    s.reader_answers([], extra="D,{id},{seq}," + str(note.id) + "," + str(int(time.time() * 1000)) + "\n")
+    s.merge()
+    why = s.why()
+    check(not any("note types" in w for w in why), "last note of a note type deleted on the reader: no type change",
+          why)
+
+    # F5) Burying follows Anki's sync per sibling: a sibling changed in Anki after the
+    #     reader's answer is not buried; one buried gets the answer's time; a note deleted
+    #     on the reader buries nothing.
+    s = two_sided(bury_new=True)
+    s.reader_answers([s.cids[0]])
+    answer_s = s.last_ms // 1000
+    time.sleep(1.1)
+    s.col.sched.reposition_new_cards([s.cids[1]], starting_from=500, step_size=1, randomize=False,
+                                     shift_existing=False)  # in Anki, after the reader's answer
+    s.merge()
+    check(s.col.get_card(s.cids[1]).queue == 0, "sibling changed in Anki after the answer: not buried",
+          s.col.get_card(s.cids[1]).queue)
+    s = two_sided(bury_new=True)
+    s.reader_answers([s.cids[0]])
+    answer_s = s.last_ms // 1000
+    s.merge()
+    c = s.col.get_card(s.cids[1])
+    check(c.queue == -2 and c.mod == answer_s, "buried sibling's time = the reader's answer time",
+          (c.queue, c.mod, answer_s))
+    s = two_sided(bury_new=True)
+    nid = s.col.get_card(s.cids[0]).nid
+    s.reader_answers([s.cids[0]], extra="D,{id},{seq}," + str(nid) + "," + str(int(time.time() * 1000) + 3000)
+                     + "\n")
+    rep = s.merge()
+    check(rep.notes_deleted == 1 and not any("buried" in n for n in rep.notes),
+          "note deleted on the reader: its siblings not reported buried", rep.notes)
+
     # 18. Images: same content written again is not a change; new content or an image
     # missing at the export and added since is.
     from PyQt6.QtGui import QImage

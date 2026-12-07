@@ -179,6 +179,16 @@ def _local_files(root: str) -> dict[str, str]:
     return out
 
 
+def _forget_export(root: str) -> None:
+    """Removes the staging folder's export: /anki, the font and the launcher."""
+    local_dir = os.path.join(root, fmt.SD_DIR)
+    shutil.rmtree(local_dir, ignore_errors=True)
+    shutil.rmtree(local_dir + ".old", ignore_errors=True)  # never brought back as the reader's
+    shutil.rmtree(os.path.join(root, ".fonts", fontgen.FAMILY), ignore_errors=True)
+    if os.path.isfile(os.path.join(root, fmt.LAUNCHER)):
+        os.remove(os.path.join(root, fmt.LAUNCHER))
+
+
 def pull(dev: Device, root: str, progress=lambda _t: None) -> None:
     """Makes the staging folder's /anki match the reader's for what the add-on reads."""
     progress("Listing the reader's Anki folder...")
@@ -186,8 +196,7 @@ def pull(dev: Device, root: str, progress=lambda _t: None) -> None:
     local_dir = os.path.join(root, fmt.SD_DIR)
     remote = dev.listdir("/" + fmt.SD_DIR)
     if remote is None:  # nothing on the reader yet (or the card was wiped): start clean
-        shutil.rmtree(local_dir, ignore_errors=True)
-        shutil.rmtree(local_dir + ".old", ignore_errors=True)  # never brought back as the reader's
+        _forget_export(root)
         _save_manifest(root, {})
         return
     files = {n: it for n, it in remote.items() if not it.get("isDirectory")}
@@ -204,7 +213,9 @@ def pull(dev: Device, root: str, progress=lambda _t: None) -> None:
         dev.download(f"/{fmt.SD_DIR}/export.json") == open(local_export, "rb").read()
     if not same_export:
         # Exported from elsewhere (another computer, a card reader): take the reader's copy as it is.
-        shutil.rmtree(local_dir, ignore_errors=True)
+        # This folder's font and launcher were another export's: dropped, so a sync that keeps the
+        # reader's export never sends them (a new export writes its own).
+        _forget_export(root)
         manifest = {}
         wanted = list(files)
     else:

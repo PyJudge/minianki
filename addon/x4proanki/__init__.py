@@ -1,7 +1,8 @@
 """Study Anki decks on an Xteink reader (X3, X4, X4C or X4 Pro) without a network.
 
 Tools > <name>: Sync with the reader...  (reader reviews -> collection, then the reader's decks out
-again with their current schedule; decks can be added there, and are deleted on the reader)
+again with their current schedule when Anki has something new for them; decks can be added there,
+and are deleted on the reader)
 
 The slow steps (reading from and sending to the reader, converting cards,
 merging) run off the main thread (QueryOp), one after another, with a progress
@@ -317,8 +318,9 @@ if mw is not None:
     def on_sync() -> None:
         _done.clear()
         # "{dev}" is filled in by the box with the device chosen there.
-        target = _pick_target("Sync", "Adds the reviews done on the {dev} to Anki (after a backup), then puts the "
-                              "decks on the {dev} out again with their current schedule. You can add decks; decks "
+        target = _pick_target("Sync", "Adds the reviews done on the {dev} to Anki (after a backup), then, when Anki "
+                              "has something new for them, puts the decks on the {dev} out again with their current "
+                              "schedule. You can add decks; decks "
                               "already on the {dev} are always synced (delete one on the {dev} to take it off).")
         if not target:
             return
@@ -369,7 +371,7 @@ if mw is not None:
         for did in chosen:
             readerdecks.add(mw.col, rd, did)
         if discard:
-            _write(dev, root, rd, None, discard=True)
+            _write(dev, root, rd, None, [], discard=True)
         else:
             _merge(dev, root, rd)
 
@@ -386,81 +388,76 @@ if mw is not None:
             else:  # nothing was written before this point
                 showWarning(f"Merge failed. The collection was not changed and the reviews stay on the reader.\n\n{e}")
 
-        def merged(rep) -> None:
-            mw.reset()
-            _did(f"Added {rep.reviews} reviews to Anki" if rep.reviews else "No new reviews to add")
-            try:
+        def merge_and_check(_progress):
+            rep = merge_log(mw.col, root, _state_dir(), before_write=backup)
+            try:  # off the main thread too: it hashes the cards' images
                 why = export_needed(mw.col, root, _state_dir(), rd.roots, rd.excluded, device=_device())
             except Exception as e:  # noqa: BLE001 — cannot tell: make the export again
                 why = [f"could not compare with the reader's export ({e})"]
+            return rep, why
+
+        def merged(result) -> None:
+            rep, why = result
+            mw.reset()
+            _did(f"Added {rep.reviews} reviews to Anki" if rep.reviews else "No new reviews to add")
             if why:
-                rep.resent_because = why
-                _write(dev, root, rd, rep)
-            else:
-                _keep(dev, root, rd, rep)
+                _write(dev, root, rd, rep, why)
+            else:  # Anki has nothing new for the reader's decks: they stay, the merged log goes back
+                _send(dev, root, rd, rep, None, [])
 
-        _step(f"Adding the {_dev()}'s reviews to Anki...",
-              lambda _progress: merge_log(mw.col, root, _state_dir(), before_write=backup), merged, failed)
+        _step(f"Adding the {_dev()}'s reviews to Anki...", merge_and_check, merged, failed)
 
-    def _keep(dev: Device | None, root: str, rd, rep) -> None:
-        """Anki has nothing new for the reader's decks: they stay as they are. Only
-        the merged log goes back (Wi-Fi), as the reader counts on from it."""
+    def _send(dev: Device | None, root: str, rd, rep, exp, why: list[str]) -> None:
+        """Wi-Fi: sends what changed in the staging folder (a new export, or only the
+        merged log), then the summary. On an SD card everything is written already."""
         if dev is None:
-            _done_summary(rep, None, None, rd, kept=True)
+            _done_summary(rep, exp, None, rd, why)
             return
 
         def sent(n: int) -> None:
             _did(f"Sent {n} changed files to the {_dev()}")
-            _done_summary(rep, None, n, rd, kept=True)
+            _done_summary(rep, exp, n, rd, why)
 
         def push_failed(e: Exception) -> None:
+            if rep is None:
+                showWarning(f"Sending stopped: {e}\n\nSync again to finish sending.")
+                return
             rep.notes.append(f"The reviews are in Anki, but the {_dev()} was not updated ({e}). Sync again "
                              "over Wi-Fi: reviews already added are not counted twice.")
-            _done_summary(rep, None, None, rd)
+            _done_summary(rep, None, None, rd, None)
 
         _step(f"Sending to the {_dev()}...", lambda progress: push(dev, root, progress=progress), sent, push_failed)
 
-    def _write(dev: Device | None, root: str, rd, rep, discard: bool = False) -> None:
+    def _write(dev: Device | None, root: str, rd, rep, why: list[str], discard: bool = False) -> None:
         """The reader's decks with their current schedule into the staging folder or
-        on the SD card, then (Wi-Fi) sent. The merged log goes back too."""
+        on the SD card, then (Wi-Fi) sent. The merged log goes back too. `why`: the
+        reasons the decks are made again (shown in the summary)."""
         def write_failed(e: Exception) -> None:
             if rep is None:
                 showWarning(_export_error(e))
                 return
-            why = str(e) if isinstance(e, ExportError) else f"{type(e).__name__}: {e}"
-            rep.notes.append(f"The reviews are in Anki, but the decks on the {_dev()} were not updated ({why}). "
+            reason = str(e) if isinstance(e, ExportError) else f"{type(e).__name__}: {e}"
+            rep.notes.append(f"The reviews are in Anki, but the decks on the {_dev()} were not updated ({reason}). "
                              "Sync again to update them.")
-            _done_summary(rep, None, None, rd)
+            _done_summary(rep, None, None, rd, None)
 
         def written(exp) -> None:
             _did(f"Converted {exp.cards} cards for the {_dev()}")
-            if dev is None:
-                _done_summary(rep, exp, None, rd)
-                return
-
-            def sent(n: int) -> None:
-                _did(f"Sent {n} changed files to the {_dev()}")
-                _done_summary(rep, exp, n, rd)
-
-            def push_failed(e: Exception) -> None:
-                if rep is None:
-                    showWarning(f"Sending stopped: {e}\n\nSync again to finish sending.")
-                    return
-                rep.notes.append(f"The reviews are in Anki, but the {_dev()} was not updated ({e}). Sync again "
-                                 "over Wi-Fi: reviews already added are not counted twice.")
-                _done_summary(rep, None, None, rd)
-
-            _step(f"Sending to the {_dev()}...", lambda progress: push(dev, root, progress=progress), sent, push_failed)
+            _send(dev, root, rd, rep, exp, why)
 
         _step(f"Converting the cards for the {_dev()} (text, images, font)...",
               lambda progress: export_decks(mw.col, rd.roots, root, _state_dir(), excluded=rd.excluded,
                                             discard_pending=discard, progress=progress, device=_device()),
               written, write_failed)
 
-    def _done_summary(rep, exp, sent: int | None, rd, kept: bool = False) -> None:
+    def _done_summary(rep, exp, sent: int | None, rd, why: list[str] | None) -> None:
+        """`why`: the reasons the decks were made again; [] with no export = kept as
+        they were; None when the sync stopped before the reader was updated."""
         lines = []
-        if rep is not None and (rep.reviews or rep.notes_deleted):
+        if rep is not None and (rep.reviews or rep.notes_deleted or rep.flags):
             lines.append(f"Added {rep.reviews} reviews from the {_dev()} (a backup was made first).")
+            if rep.flags:
+                lines.append(f"Flags set or cleared on the {_dev()}, now in Anki: {rep.flags}")
             lines.append(f"Cards taking the {_dev()}'s state (changed there last): {rep.applied}")
             lines.append(f"Cards keeping Anki's state (changed in Anki last; reviews added to history): "
                          f"{rep.revlog_only}")
@@ -468,7 +465,7 @@ if mw is not None:
             lines.append(f"Notes deleted on the {_dev()}, now deleted in Anki: {rep.notes_deleted}")
         elif rep is not None:
             lines.append(f"No new reviews on the {_dev()}.")
-        if kept:
+        if exp is None and why == []:
             names = [mw.col.decks.name(d) for d in rd.roots if mw.col.decks.get(d, default=False)]
             sent_text = " (sent: only the merged review log)" if sent else ""
             lines.append(f"On the {_dev()}: {', '.join(names) if names else 'no decks'} — unchanged, nothing new in "
@@ -477,7 +474,6 @@ if mw is not None:
             names = exp.deck_names
             where = f"sent to the {_dev()} ({sent} changed files)" if sent is not None else "written to the SD card"
             lines.append(f"On the {_dev()}: {', '.join(names) if names else 'no decks'} — {where}.")
-            why = rep.resent_because if rep is not None else None
             if why:
                 lines.append("Made again because: " + "; ".join(why) + ".")
             lines.append(_export_summary(exp))

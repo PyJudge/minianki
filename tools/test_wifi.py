@@ -272,6 +272,26 @@ def main() -> int:
     check(json.load(open(os.path.join(sd, "anki", "export.json")))["export_id"] ==
           json.load(open(os.path.join(staging, "anki", "export.json")))["export_id"], "reader has the finished export")
 
+    # 4c. Exported to the reader's SD card from this computer (new characters, so a new
+    # font), then a Wi-Fi sync with nothing new in Anki: the reader's export is kept, and
+    # the staging folder's fonts from the earlier Wi-Fi export must not replace its font.
+    n = col.new_note(col.models.by_name("Basic"))
+    n["Front"], n["Back"] = "日本語", "かな"
+    col.add_note(n, did)
+    export_decks(col, [did], sd, state)  # written straight onto the reader's card
+    font_dir = os.path.join(sd, ".fonts", "X3Anki")
+    font_before = {f: open(os.path.join(font_dir, f), "rb").read() for f in os.listdir(font_dir)}
+    launcher_before = open(os.path.join(sd, "Anki.x3anki"), "rb").read()
+    wifi.pull(dev, staging)
+    why = export_needed(col, staging, state, [did], [])
+    FakeReader.uploads = []
+    wifi.push(dev, staging)
+    font_after = {f: open(os.path.join(font_dir, f), "rb").read() for f in os.listdir(font_dir)}
+    check(why == [] and FakeReader.uploads == [], f"SD-card export kept over Wi-Fi: nothing sent ({why}, "
+          f"{FakeReader.uploads})")
+    check(font_after == font_before and open(os.path.join(sd, "Anki.x3anki"), "rb").read() == launcher_before,
+          "the reader's font and launcher stay those of its export")
+
     # 5. A reader whose /anki is someone else's folder is refused.
     shutil.move(os.path.join(sd, "anki"), os.path.join(tmp, "moved"))
     os.makedirs(os.path.join(sd, "anki"))

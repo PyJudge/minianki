@@ -23,7 +23,13 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+
+# The simulator reads the time in UTC (no time zone is set on it); Anki here must count
+# days in the same zone, or the two disagree from the day's start hour to that hour UTC.
+os.environ["TZ"] = "UTC"
+time.tzset()
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon"))
 
@@ -124,6 +130,30 @@ def logged_answers(sd: str) -> list[int]:
     return [int(p[3]) for p in lines if p[0] == "A" and int(p[2]) not in undone]
 
 
+def learning_order_only(sd: str, n_first: int, got_after: list[str], want_after: list[str]) -> bool:
+    """True when the reader's cards after the first answers differ from Anki's only in
+    the order of intraday learning cards shown again, and the reader showed those by
+    their due times (from its own log). Anki adds a fuzz to learning due times (rslib
+    scheduler/answering/learning.rs learning_ivl_with_fuzz, seeded by card id and reps,
+    so the same on the reader); Anki here answers everything at once while the reader
+    answers seconds apart and is put to sleep in between, so two learning cards due
+    within those seconds of each other may come in either order."""
+    if sorted(got_after) != sorted(want_after):
+        return False
+    i = next(k for k, (g, w) in enumerate(zip(got_after, want_after)) if g != w)
+    path = os.path.join(sd, "anki", "reviews.log")
+    lines = [ln.split(",") for ln in open(path).read().splitlines()]
+    undone = {int(p[2]) for p in lines if p[0] == "U"}
+    log = [(int(p[3]), int(p[8]), int(p[9])) for p in lines if p[0] == "A" and int(p[2]) not in undone]
+    dues = []
+    for k in range(n_first + i, len(log)):
+        before = [e for e in log[:k] if e[0] == log[k][0]]
+        if not before or before[-1][1] != 1:  # not shown again as an intraday learning card
+            return False
+        dues.append(before[-1][2])
+    return dues == sorted(dues)
+
+
 def reader(sd: str, steps: list[str]) -> list[str]:
     t, keys = 2500, []
     for s in " ".join(steps).split():
@@ -196,8 +226,8 @@ def check_case(case: str, steps: str, leave: list[str], restart: bool = False) -
         got = logged_answers(sd)
         got_first, got_after = got[: len(answered)], [names[c] for c in got[len(answered):]]
         counts = deck_counts(screens)
-        good = (got_first == answered and got_after == want_after
-                and (restart or counts[1:2] == [want_counts]))
+        same_order = got_after == want_after or learning_order_only(sd, len(answered), got_after, want_after)
+        good = got_first == answered and same_order and (restart or counts[1:2] == [want_counts])
         how = "asleep and woken" if restart else "left and opened again"
         print(("ok   " if good else "FAIL ") + f"{case} {steps}, {how}: first {[names[c] for c in answered]}; "
               f"then {got_after} (Anki {want_after})" + ("" if restart else
