@@ -1,0 +1,1 @@
+Lucide icon sources (https://github.com/lucide-icons/lucide) are not vendored here; tools/gen_icons.py needs them only to make new icons.

@@ -1,0 +1,7 @@
+target/
+__pycache__/
+*.pyc
+.DS_Store
+user_files/
+dist/
+addon/x4proanki/libankicore_host.*

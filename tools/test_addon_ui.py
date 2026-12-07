@@ -1,0 +1,353 @@
+"""The add-on's Tools menu command (Sync) over Wi-Fi, with a stand-in for Anki's
+window (aqt) around a real collection and test_wifi.py's stand-in reader:
+
+- the slow steps, waiting for the reader included, run off the main thread
+  (QueryOp): no main-thread callback takes long, so Anki stays responsive;
+- the progress window lists the steps done ("✓ Connected ...") above the current one;
+- decks on the reader stay there when another one is added; a deck deleted on the
+  reader (X line) leaves with its reviews not yet in Anki; a renamed deck follows;
+- the summary says what happened, and the reviews reach Anki and the decks the reader;
+- one installed add-on syncs an X3 and an X4 Pro in turn (the Device setting), and stops
+  before reading anything when the reader on Wi-Fi is another model than the setting.
+
+    python tools/test_addon_ui.py      (Anki oracle venv)
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import sys
+import tempfile
+import threading
+import time
+import types
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from test_merge_edges import Reader  # noqa: E402
+from test_wifi import FakeReader  # noqa: E402
+
+ok = True
+MAIN = threading.get_ident()
+main_queue: queue.Queue = queue.Queue()
+op_threads: list[int] = []
+labels: list[str] = []
+infos: list[str] = []
+warnings: list[str] = []
+asked: list[str] = []
+
+
+def check(cond, msg):
+    global ok
+    print(("ok   " if cond else "FAIL ") + msg)
+    ok &= bool(cond)
+
+
+class QueryOp:
+    """aqt.operations.QueryOp: op on a worker thread, success/failure back on the main thread."""
+
+    def __init__(self, *, parent, op, success):
+        self._op, self._success, self._failure = op, success, None
+
+    def failure(self, fn):
+        self._failure = fn
+        return self
+
+    def without_collection(self):
+        return self
+
+    def with_progress(self, label=None):
+        self._label = label
+        return self
+
+    def run_in_background(self):
+        mw.progress.start(label=self._label)
+
+        def work():
+            op_threads.append(threading.get_ident())
+            try:
+                result = self._op(mw.col)
+            except Exception as e:  # noqa: BLE001
+                main_queue.put(lambda err=e: (mw.progress.finish(), self._failure(err)))
+                return
+            main_queue.put(lambda: (mw.progress.finish(), self._success(result)))
+
+        threading.Thread(target=work).start()
+
+
+class Progress:
+    def start(self, label=None, immediate=False):
+        labels.append(label or "")
+
+    def update(self, label=None, **_kw):
+        assert threading.get_ident() == MAIN, "progress.update off the main thread"
+        if label:
+            labels.append(label)
+
+    def finish(self):
+        pass
+
+    def want_cancel(self):
+        return False
+
+
+class Mw:
+    def __init__(self, col, addons):
+        self.col = col
+        self.progress = Progress()
+        self.taskman = types.SimpleNamespace(run_on_main=main_queue.put)
+        self.app = types.SimpleNamespace(processEvents=lambda: None)
+        os.makedirs(os.path.join(addons, "backups"), exist_ok=True)  # Anki's profile always has one
+        self.pm = types.SimpleNamespace(name="test", backupFolder=lambda: os.path.join(addons, "backups"))
+        self.form = types.SimpleNamespace(menuTools=types.SimpleNamespace(addAction=lambda a: None))
+        self.config = {}
+        self.addonManager = types.SimpleNamespace(
+            addonsFolder=lambda name: os.path.join(addons, name), getConfig=lambda name: dict(self.config),
+            writeConfig=lambda name, cfg: self.config.update(cfg))
+
+    def reset(self):
+        pass
+
+
+def install_fake_aqt():
+    aqt = types.ModuleType("aqt")
+    aqt.mw = mw
+    ops = types.ModuleType("aqt.operations")
+    ops.QueryOp = QueryOp
+    qt = types.ModuleType("aqt.qt")
+    for n in ("QAction", "QComboBox", "QDialog", "QDialogButtonBox", "QFileDialog", "QHBoxLayout", "QLabel",
+              "QMessageBox", "Qt", "QTimer", "QTreeWidget", "QTreeWidgetItem", "QVBoxLayout"):
+        setattr(qt, n, type(n, (), {"__init__": lambda self, *a, **k: None, "triggered": types.SimpleNamespace(
+            connect=lambda fn: None)}))
+    qt.QTimer.timeout = None
+    qt.QTimer.start = qt.QTimer.stop = lambda self, *a: None
+    qt.qconnect = lambda signal, fn: None
+    utils = types.ModuleType("aqt.utils")
+    utils.askUser = lambda *a, **k: asked.append(a[0] if a else "") or True
+    utils.showInfo = infos.append
+    utils.showWarning = warnings.append
+    utils.tooltip = lambda *a, **k: None
+    sys.modules.update({"aqt": aqt, "aqt.operations": ops, "aqt.qt": qt, "aqt.utils": utils})
+
+
+slowest_main = 0.0  # longest main-thread callback (the window stutters while one runs)
+
+
+def run_main_loop(timeout=300):
+    """Processes main-thread callbacks until a summary or warning is shown."""
+    global slowest_main
+    end = time.time() + timeout
+    while time.time() < end and not infos and not warnings:
+        try:
+            fn = main_queue.get(timeout=0.2)
+        except queue.Empty:
+            continue
+        t = time.time()
+        fn()
+        slowest_main = max(slowest_main, time.time() - t)
+
+
+def main() -> int:
+    global mw
+    import json
+    import shutil
+    from anki.collection import Collection
+
+    tmp = tempfile.mkdtemp()
+    col = Collection(os.path.join(tmp, "c.anki2"))
+    m = col.models.by_name("Basic")
+    did = col.decks.id("W")
+    vid = col.decks.id("V")
+    for i in range(3):
+        for d in (did, vid):
+            n = col.new_note(m)
+            n["Front"], n["Back"] = f"q{d % 7}{i}", f"a{i}"
+            col.add_note(n, d)
+    cids = sorted(col.find_cards('"deck:W"'))
+    vcids = sorted(col.find_cards('"deck:V"'))
+    sd = os.path.join(tmp, "reader-sd")
+    os.makedirs(sd)
+    FakeReader.sd = sd
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeReader)
+    # The reader joins the network 2.5 s after Sync starts: the add-on waits and tries again.
+    threading.Timer(2.5, lambda: threading.Thread(target=srv.serve_forever, daemon=True).start()).start()
+
+    mw = Mw(col, os.path.join(tmp, "addons"))
+    install_fake_aqt()
+    sys.modules.pop("x4proanki", None)  # loaded without aqt by test_wifi's import: load it again inside "Anki"
+    import x4proanki as addon
+
+    mw.config.update(wifi_host=f"127.0.0.1:{srv.server_port}")
+    shown: list[list[int]] = []  # the decks the window lists as on the reader, each sync
+    pick: list[int] = []
+
+    def pick_decks(on_reader):
+        shown.append(list(on_reader))
+        return list(pick)
+
+    addon._pick_decks = pick_decks
+    addon._pick_target = lambda *a: "wifi"
+
+    def sync(add: list[int]) -> None:
+        pick[:] = add
+        infos.clear()
+        warnings.clear()
+        labels.clear()
+        op_threads.clear()
+        addon.on_sync()
+        run_main_loop()
+
+    def export() -> dict:
+        return json.load(open(os.path.join(sd, "anki", "export.json")))
+
+    def decks_on_reader() -> set[str]:
+        return {d["name"] for d in export()["decks"] if d["count"]}
+
+    # 1. First sync: nothing on the reader; W is added.
+    srv.socket.close()  # not listening yet: connections are refused until the reader "joins"
+    srv.socket = __import__("socket").socket()
+    srv.socket.setsockopt(__import__("socket").SOL_SOCKET, __import__("socket").SO_REUSEADDR, 1)
+    srv.socket.bind(("127.0.0.1", srv.server_port))
+    threading.Timer(2.4, srv.socket.listen).start()
+    sync([did])
+    check(not warnings, f"first sync: no warning {warnings}")
+    check(shown[-1] == [], f"the window showed no decks on the reader ({shown[-1]})")
+    check(infos and "On the X4 Pro: W" in infos[0], f"summary names the deck: {infos[:1]}")
+    check(decks_on_reader() == {"W"} and export()["roots"] == [did] and export()["version"] == 4,
+          f"the reader has W, root {export().get('roots')}")
+    check(op_threads and MAIN not in op_threads, f"{len(op_threads)} steps ran off the main thread")
+    check(slowest_main < 0.3, f"longest main-thread callback {slowest_main:.2f} s")
+    steps = [line for lab in labels for line in lab.splitlines()]
+    for want in ("✓ Connected to the X4 Pro", "✓ Got the X4 Pro's reviews", "✓ Converted 3 cards",
+                 "Converting the cards", "Sending to the X4 Pro"):
+        check(any(s.startswith(want) for s in steps), f"progress shows '{want}'")
+
+    # 2. The reader studies two W cards; W is renamed in Anki and the add-on's
+    # record of the export is lost. Sync with nothing checked keeps W on the reader.
+    reader = Reader(sd, export()["export_id"])
+    now = int(time.time() * 1000)
+    for i, cid in enumerate(cids[:2]):
+        reader.answer(cid, 3, now + i * 1000)
+    reader.write()
+    col.decks.rename(col.decks.get(did), "W renamed")
+    shutil.rmtree(os.path.join(mw.addonManager.addonsFolder("x4proanki"), "user_files", "test", "exports"))
+    sync([])
+    check(not warnings, f"sync: no warning {warnings}")
+    check(shown[-1] == [did], f"the window listed W as on the reader ({shown[-1]})")
+    check(infos and "Added 2 reviews from the X4 Pro" in infos[0], f"sync summary: {infos[:1]}")
+    check(col.db.scalar("select count() from revlog") == 2, "two reviews in Anki")
+    check("no record of the export" in infos[0], "summary says the reader's card file was used")
+    check(decks_on_reader() == {"W renamed"}, f"the renamed deck went back to the reader ({decks_on_reader()})")
+    check("✓ Added 2 reviews to Anki" in "\n".join(labels), "progress lists the merge as done")
+    check(col.decks.get(did)["newToday"][1] == 2, "the reader's two new cards count toward Anki's daily limit")
+
+    # 3. Adding V keeps W: the reader holds both.
+    sync([vid])
+    check(not warnings and decks_on_reader() == {"W renamed", "V"}, f"V added, W kept ({decks_on_reader()} {warnings})")
+    check(sorted(export()["roots"]) == sorted([did, vid]), f"roots {export()['roots']}")
+
+    # 4. On the reader: a W answer, a V answer, then V deleted there (X line). The
+    # V answer does not reach Anki, V leaves the reader, W stays.
+    reader = Reader(sd, export()["export_id"])
+    reader.seq = 100
+    t = int(time.time() * 1000) + 5000
+    reader.answer(cids[2], 3, t)
+    reader.answer(vcids[0], 3, t + 1000)
+    vindex = [d["name"] for d in export()["decks"]].index("V")
+    vnote = col.get_card(vcids[1]).nid
+    e, q = reader.export_id, reader.seq
+    reader.write(f"F,{e},{q + 1},{vcids[0]},1,{t + 1500}\nD,{e},{q + 2},{vnote},{t + 1600}\n"
+                 f"X,{e},{q + 3},{vindex},{t + 2000}\n")
+    before = col.db.scalar("select count() from revlog")
+    sync([])
+    check(not warnings, f"sync after deleting V: no warning {warnings}")
+    check(shown[-1] == [did], f"the window no longer lists V on the reader ({shown[-1]})")
+    check(col.db.scalar("select count() from revlog") == before + 1, "only the W answer reached Anki")
+    check(not col.db.scalar("select count() from revlog where cid = ?", vcids[0]), "the V answer did not")
+    check(col.get_card(vcids[0]).user_flag() == 0, "nor the V flag")
+    check(col.db.scalar("select 1 from notes where id = ?", vnote) == 1, "nor the V note deletion")
+    check(decks_on_reader() == {"W renamed"} and export()["roots"] == [did], f"V left the reader ({decks_on_reader()})")
+    names = os.listdir(os.path.join(sd, "anki"))
+    check("reviews.log" not in names, "the log was retired on the reader")
+
+    # 5. V can be put back.
+    sync([vid])
+    check(decks_on_reader() == {"W renamed", "V"}, f"V back on the reader ({decks_on_reader()})")
+
+    # 6. A log with nothing but a deck deletion: V goes, and the retired log is named by
+    # the X line's seq (not -0, which a second such log would overwrite).
+    eid = export()["export_id"]
+    vindex = [d["name"] for d in export()["decks"]].index("V")
+    with open(os.path.join(sd, "anki", "reviews.log"), "w") as f:
+        f.write(f"X,{eid},7,{vindex},{int(time.time() * 1000)}\n")
+    sync([])
+    check(not warnings and decks_on_reader() == {"W renamed"}, f"X-only log: V left ({decks_on_reader()} {warnings})")
+    check(f"reviews.merged-{eid}-7.log" in os.listdir(os.path.join(sd, "anki")), "the X-only log kept as merged-<id>-7")
+
+    # 7. Device = X3 while the X4 Pro is on Wi-Fi: stops once the reader is found,
+    # before anything is read or written.
+    staging = os.path.join(mw.addonManager.addonsFolder("x4proanki"), "user_files", "test")
+    files_before = {n: open(os.path.join(sd, "anki", n), "rb").read() for n in os.listdir(os.path.join(sd, "anki"))
+                    if os.path.isfile(os.path.join(sd, "anki", n))}
+    windows = len(shown)
+    mw.config["device"] = "x3"
+    sync([])
+    want = ("The reader on Wi-Fi is an X4 Pro, but Device is set to X3. Nothing was changed. "
+            "Choose X4 Pro and sync again.")
+    check(warnings == [want], f"mismatch message: {warnings}")
+    check(len(shown) == windows and not os.path.exists(os.path.join(staging, "wifi-sd-x3")),
+          "nothing pulled, no deck window")
+    check(files_before == {n: open(os.path.join(sd, "anki", n), "rb").read() for n in files_before},
+          "the reader's files are unchanged")
+
+    # 8. The same add-on with Device = X3 syncs an X3 (its own SD card): export for
+    # the X3, its reviews merged; then the X4 Pro again with Device = X4 Pro.
+    sd3 = os.path.join(tmp, "x3-sd")
+    os.makedirs(sd3)
+    FakeReader.sd, FakeReader.device = sd3, "X3"
+    sync([vid])
+    check(not warnings and "On the X3: V" in (infos or [""])[0], f"X3 first sync: {warnings} {infos[:1]}")
+    x3_export = json.load(open(os.path.join(sd3, "anki", "export.json")))
+    check(x3_export["device"] == "x3", f"X3 export says device x3 ({x3_export.get('device')})")
+    check(os.path.isdir(os.path.join(staging, "wifi-sd-x3")), "the X3 has its own staging folder")
+    reader = Reader(sd3, x3_export["export_id"])
+    reader.answer(vcids[2], 3, int(time.time() * 1000) + 9000)
+    reader.write()
+    before = col.db.scalar("select count() from revlog")
+    sync([])
+    check(not warnings and "Added 1 reviews from the X3" in (infos or [""])[0], f"X3 merge: {warnings} {infos[:1]}")
+    check(col.db.scalar("select count() from revlog where cid = ?", vcids[2]) == 1 and
+          col.db.scalar("select count() from revlog") == before + 1, "the X3 answer reached Anki")
+    FakeReader.sd, FakeReader.device = sd, "xteink_x4_pro"
+    mw.config["device"] = "x4pro"
+    reader = Reader(sd, export()["export_id"])
+    reader.seq = 200
+    reader.answer(cids[0], 3, int(time.time() * 1000) + 20000)
+    reader.write()
+    sync([])
+    check(not warnings and "Added 1 reviews from the X4 Pro" in (infos or [""])[0],
+          f"X4 Pro merge with the same add-on: {warnings} {infos[:1]}")
+    check(export()["device"] == "x4pro", f"the X4 Pro export stays x4pro ({export().get('device')})")
+
+    # 9. SD card folder: its export.json says another device than the setting: stops too.
+    mw.config["device"] = "x4"
+    addon._pick_target = lambda *a: sd3
+    sync([])
+    check(warnings == ["The SD card was written for an X3, but Device is set to X4. Nothing was changed. "
+                       "Choose X3 and sync again."], f"SD card mismatch: {warnings}")
+    srv.shutdown()
+    col.close()
+    print("PASS" if ok else "FAILED")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    code = main()
+    sys.stdout.flush()
+    # Leave without Python's teardown: the stand-in Qt objects made on worker threads
+    # crash it (exit 139) after the result is printed.
+    os._exit(code)

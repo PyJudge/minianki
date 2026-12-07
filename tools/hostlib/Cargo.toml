@@ -1,0 +1,8 @@
+[package]
+name = "ankicore_host"
+version = "0.1.0"
+edition = "2021"
+[lib]
+crate-type = ["cdylib"]
+[dependencies]
+ankicore = { path = "../../ankicore" }
