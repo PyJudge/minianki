@@ -60,6 +60,9 @@ intervalo hasta el siguiente repaso.
 | Menú (bandera, borrar nota, salir del mazo) | Toca `Menu` | 1.er botón inferior |
 | Desplazar una tarjeta larga | Desliza hacia arriba o abajo | Botón lateral superior o inferior |
 
+Cuando no queda nada por estudiar, los botones `Again` y `Good` muestran `Exit` y vuelven a la lista de mazos.
+`Menu` abre el menú (deshacer si hay algo que deshacer, salir del mazo).
+
 <p align="center"><img src="docs/media/buttons.gif" alt="Estudiando con botones en el X4 Classic" width="260"></p>
 
 En los lectores con botones, la lista de mazos funciona así: con los botones laterales te mueves entre los mazos, `Confirm`

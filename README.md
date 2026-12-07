@@ -59,6 +59,9 @@ The card screen has `Menu · Undo · Again · Good` at the bottom, with the next
 | Menu (flag, delete note, leave the deck) | Tap `Menu` | 1st bottom button |
 | Scroll a long card | Swipe up or down | Upper or lower side button |
 
+When there is nothing left to study, the `Again` and `Good` buttons both read `Exit` and go back to the deck list.
+`Menu` opens the menu (Undo, if there is something to undo, and leave the deck).
+
 <p align="center"><img src="docs/media/buttons.gif" alt="Studying with buttons on the X4 Classic" width="260"></p>
 
 On button readers, use the side buttons to move through the deck list, `Confirm` opens one,

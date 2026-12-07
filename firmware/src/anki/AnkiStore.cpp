@@ -238,8 +238,8 @@ bool Store::load() {
     d.preset = o["preset"] | 0;
     d.first = o["first"] | 0u;
     d.count = o["count"] | 0u;
-    d.newDone = o["new_done"] | 0;
-    d.reviewsDone = o["rev_done"] | 0;
+    d.newDone = o["new_done"] | int32_t{0};
+    d.reviewsDone = o["rev_done"] | int32_t{0};
     const auto limit = [&o](const char* key) { return o[key].isNull() ? -1 : o[key].as<int32_t>(); };
     d.newLimit = limit("new_limit");
     d.reviewLimit = limit("rev_limit");
@@ -292,7 +292,27 @@ bool Store::readCard(const uint32_t index, CardRecord& out) const {
   HalFile f;
   if (!Storage.openFileForRead("ANKI", CARDS_PATH, f)) return false;
   if (!f.seek(static_cast<size_t>(index) * sizeof(CardRecord))) return false;
-  return f.read(&out, sizeof(out)) == static_cast<int>(sizeof(out));
+  if (f.read(&out, sizeof(out)) != static_cast<int>(sizeof(out))) return false;
+  if (unburyExported(timingNow())) restoreBuried(out.card);
+  return true;
+}
+
+// The queue from the card's type (rslib/src/scheduler/filtered/card.rs
+// restore_queue_from_type): learning and relearning by whether `due` is a time.
+void Store::restoreBuried(AkCard& c) {
+  if (c.queue != -2 && c.queue != -3) return;
+  switch (c.ctype) {
+    case 0:
+      c.queue = 0;
+      break;
+    case 1:
+    case 3:
+      c.queue = c.due > 1'000'000'000 ? 1 : 3;
+      break;
+    default:
+      c.queue = 2;
+      break;
+  }
 }
 
 bool Store::openCardsAt(const uint32_t first, HalFile& f) const {
@@ -471,6 +491,7 @@ DueCounts Store::subtreeCounts(const size_t deckIndex, const AkTiming& t) const 
     RawCounts& c = sum[i];
     forEachCard(i, [&](uint32_t, const CardRecord& r) {
       if (r.flags & FLAG_DELETED) return;
+      if (buried(r.noteId, r.card.queue, t)) return;  // a sibling answered today
       switch (r.card.queue) {
         case 0:
           c.newCards++;
@@ -615,6 +636,7 @@ uint32_t Store::readLogs() {
 void Store::rollDay(const AkTiming& t) {
   if (t.days_elapsed <= todayDay_) return;  // only forward: a clock set back keeps today's state
   todayDay_ = t.days_elapsed;
+  buriedNotes_.clear();
   for (auto& d : decks_) {
     d.newDone = d.reviewsDone = 0;
     d.mistakes.clear();
@@ -624,7 +646,7 @@ void Store::rollDay(const AkTiming& t) {
 }
 
 bool Store::noteAnswer(const size_t deckIndex, const bool counted, const bool wasNew, const bool mistake,
-                       const uint32_t cardIndex, const AkTiming& t) {
+                       const uint32_t cardIndex, const bool buried, const AkTiming& t) {
   rollDay(t);
   // The deck and its parents, as Anki's update_deck_stats (rslib/src/decks/stats.rs).
   for (int i = static_cast<int>(deckIndex); counted && i >= 0; i = parent_[static_cast<size_t>(i)]) {
@@ -634,23 +656,70 @@ bool Store::noteAnswer(const size_t deckIndex, const bool counted, const bool wa
   auto& m = decks_[deckIndex].mistakes;
   const bool added = (mistake || wasNew) && std::find(m.begin(), m.end(), cardIndex) == m.end();
   if (added) m.push_back(cardIndex);
-  if (counted || added) saveState();
+  if (counted || added || buried) saveState();
   return added;
 }
 
 void Store::takeBackAnswer(const size_t deckIndex, const bool counted, const bool wasNew, const bool addedToPractice,
-                           const uint32_t cardIndex, const uint32_t day) {
+                           const uint32_t cardIndex, const uint32_t day, const bool unburied) {
   const bool uncount = counted && day == todayDay_;  // another day's counts are gone
   for (int i = static_cast<int>(deckIndex); uncount && i >= 0; i = parent_[static_cast<size_t>(i)]) {
     Deck& d = decks_[static_cast<size_t>(i)];
-    uint16_t& n = wasNew ? d.newDone : d.reviewsDone;
-    if (n > 0) n--;
+    (wasNew ? d.newDone : d.reviewsDone)--;  // back to the count before the answer, as Anki's undo
   }
   auto& m = decks_[deckIndex].mistakes;
   const auto it = addedToPractice ? std::find(m.begin(), m.end(), cardIndex) : m.end();
   const bool removed = it != m.end();
   if (removed) m.erase(it);
-  if (uncount || removed) saveState();
+  if (uncount || removed || (unburied && day == todayDay_)) saveState();
+}
+
+std::vector<Store::BuriedNote>::iterator Store::findBuried(const int64_t noteId) {
+  return std::lower_bound(buriedNotes_.begin(), buriedNotes_.end(), noteId,
+                          [](const BuriedNote& b, const int64_t id) { return b.noteId < id; });
+}
+
+std::vector<Store::BuriedNote>::const_iterator Store::findBuried(const int64_t noteId) const {
+  return std::lower_bound(buriedNotes_.begin(), buriedNotes_.end(), noteId,
+                          [](const BuriedNote& b, const int64_t id) { return b.noteId < id; });
+}
+
+uint8_t Store::buryNote(const int64_t noteId, const uint8_t kinds, const AkTiming& t) {
+  rollDay(t);
+  if (kinds == 0) return 0;
+  const auto it = findBuried(noteId);
+  if (it != buriedNotes_.end() && it->noteId == noteId) {
+    const uint8_t added = kinds & ~it->kinds;
+    it->kinds |= kinds;
+    return added;
+  }
+  if (buriedNotes_.size() >= MAX_BURIED_NOTES) return 0;
+  // Grown only with the memory for it (no exceptions: a failed allocation stops the reader).
+  if (buriedNotes_.size() == buriedNotes_.capacity()) {
+    const size_t grown = std::min(MAX_BURIED_NOTES, std::max<size_t>(16, 2 * buriedNotes_.capacity()));
+    if (!canAllocate(grown * sizeof(BuriedNote))) return 0;
+    const size_t at = static_cast<size_t>(it - buriedNotes_.begin());
+    buriedNotes_.reserve(grown);
+    buriedNotes_.insert(buriedNotes_.begin() + static_cast<std::ptrdiff_t>(at), BuriedNote{noteId, kinds});
+    return kinds;
+  }
+  buriedNotes_.insert(it, BuriedNote{noteId, kinds});  // sorted: buried() runs for every card counted
+  return kinds;
+}
+
+void Store::unburyNote(const int64_t noteId, const uint8_t kinds, const uint32_t day) {
+  if (day != todayDay_) return;  // another day's list is gone
+  const auto it = findBuried(noteId);
+  if (it == buriedNotes_.end() || it->noteId != noteId) return;
+  it->kinds &= ~kinds;
+  if (it->kinds == 0) buriedNotes_.erase(it);
+}
+
+bool Store::buried(const int64_t noteId, const int8_t queue, const AkTiming& t) const {
+  const uint8_t kind = buryKind(queue);
+  if (kind == 0 || t.days_elapsed > todayDay_) return false;
+  const auto it = findBuried(noteId);
+  return it != buriedNotes_.end() && it->noteId == noteId && (it->kinds & kind);
 }
 
 uint32_t Store::removeMistakes(std::vector<MistakeRef>& cards, const AkTiming& t) {
@@ -716,11 +785,23 @@ void Store::loadState() {
   }
   seq_ = doc["seq"] | 0u;
   todayDay_ = doc["day"] | exportDay_;
+  buriedNotes_.clear();
+  const JsonArrayConst buried = doc["buried"].as<JsonArrayConst>();
+  if (buried.size() && canAllocate(std::min(buried.size(), MAX_BURIED_NOTES) * sizeof(BuriedNote))) {
+    buriedNotes_.reserve(std::min(buried.size(), MAX_BURIED_NOTES));
+  }
+  for (JsonVariantConst b : buried) {  // note id * 8 + kinds: one JSON value each (see saveState())
+    const int64_t v = b.as<int64_t>();
+    const auto kinds = static_cast<uint8_t>(v & 7);
+    if (buriedNotes_.size() < buriedNotes_.capacity() && kinds) buriedNotes_.push_back({v >> 3, kinds});
+  }
+  std::sort(buriedNotes_.begin(), buriedNotes_.end(),
+            [](const BuriedNote& a, const BuriedNote& b) { return a.noteId < b.noteId; });
   JsonArrayConst decks = doc["decks"].as<JsonArrayConst>();
   for (size_t i = 0; i < decks_.size() && i < decks.size(); i++) {
     JsonObjectConst o = decks[i];
-    decks_[i].newDone = o["new"] | 0;
-    decks_[i].reviewsDone = o["rev"] | 0;
+    decks_[i].newDone = o["new"] | int32_t{0};
+    decks_[i].reviewsDone = o["rev"] | int32_t{0};
     readIndices(o["mistakes"].as<JsonArrayConst>(), decks_[i].mistakes);
     readIndices(o["practiced"].as<JsonArrayConst>(), decks_[i].practiced);
   }
@@ -731,6 +812,12 @@ bool Store::saveState() const {
   doc["export_id"] = exportId_;
   doc["seq"] = seq_;
   doc["day"] = todayDay_;
+  if (!buriedNotes_.empty()) {
+    // One number per note (note id * 8 + kinds): a pair would take three JSON slots
+    // each, and this document is built at every answer. Note ids (ms) stay far below 2^60.
+    JsonArray b = doc["buried"].to<JsonArray>();
+    for (const BuriedNote& n : buriedNotes_) b.add(n.noteId * 8 + n.kinds);
+  }
   JsonArray arr = doc["decks"].to<JsonArray>();
   for (const auto& d : decks_) {
     JsonObject o = arr.add<JsonObject>();
@@ -746,7 +833,14 @@ bool Store::saveState() const {
   // Out of memory (a document missing entries, or no room for the text) must
   // never replace the state with a cut-short file.
   if (doc.overflowed()) return false;
-  const size_t size = measureJson(doc);
+  size_t size = measureJson(doc);
+  // load() reads at most MAX_STATE_JSON: past it, the buried notes are left out
+  // (siblings come back) rather than a file that cannot be read losing all of today.
+  if (size > MAX_STATE_JSON) {
+    doc.remove("buried");
+    size = measureJson(doc);
+    if (size > MAX_STATE_JSON) return false;
+  }
   if (!canAllocate(size + 1)) return false;
   std::string out;
   out.reserve(size + 1);

@@ -79,8 +79,10 @@ struct Deck {
   uint16_t preset = 0;
   uint32_t first = 0;
   uint32_t count = 0;
-  uint16_t newDone = 0;  // studied today (export counts, then the reader's)
-  uint16_t reviewsDone = 0;
+  // Studied today (export counts, then the reader's). Negative after Anki's custom
+  // study "increase today's limit" (rslib/src/decks/stats.rs extend_limits).
+  int32_t newDone = 0;
+  int32_t reviewsDone = 0;
   // The deck's own limits ("This deck" / "Today only" in Anki), -1 = none.
   int32_t newLimit = -1;
   int32_t reviewLimit = -1;
@@ -143,9 +145,11 @@ class Store {
     const Deck& d = decks_[deckIndex];
     HalFile f;
     if (!openCardsAt(d.first, f)) return false;
+    const bool unbury = unburyExported(timingNow());
     CardRecord r;
     for (uint32_t k = 0; k < d.count; k++) {
       if (f.read(&r, sizeof(r)) != static_cast<int>(sizeof(r))) return false;
+      if (unbury) restoreBuried(r.card);
       visit(d.first + k, r);
     }
     return true;
@@ -196,10 +200,37 @@ class Store {
   // One answer: counts it as a new card or a review (when `counted`) and, on Again,
   // adds the card to the mistakes, with one state save when either changes (plus the
   // day rollover's). A new card is added too. Returns whether the card was newly added.
-  bool noteAnswer(size_t deckIndex, bool counted, bool wasNew, bool mistake, uint32_t cardIndex, const AkTiming& t);
+  // `buried`: the answer buried siblings (buryNote()), saved here too.
+  bool noteAnswer(size_t deckIndex, bool counted, bool wasNew, bool mistake, uint32_t cardIndex, bool buried,
+                  const AkTiming& t);
   // Takes back what noteAnswer() did for an answer of that `day` (its counts only
-  // while it is still today), with one state save when anything changes.
-  void takeBackAnswer(size_t deckIndex, bool counted, bool wasNew, bool addedToPractice, uint32_t cardIndex, uint32_t day);
+  // while it is still today), with one state save when anything changes
+  // (`unburied`: unburyNote() was called for it).
+  void takeBackAnswer(size_t deckIndex, bool counted, bool wasNew, bool addedToPractice, uint32_t cardIndex,
+                      uint32_t day, bool unburied);
+  // Anki's "bury siblings" (rslib/src/scheduler/bury_and_suspend.rs): after an
+  // answer, the note's other cards of some kinds wait until tomorrow. Anki buries
+  // them in the collection; cards.bin stays as exported, so here they are kept per
+  // note for the day in state.json: leaving the deck or sleeping keeps them buried.
+  static constexpr uint8_t BURY_NEW = 1, BURY_REVIEW = 2, BURY_INTERDAY = 4;
+  // The kinds a deck's options bury (Anki's BuryMode::from_deck_config).
+  static uint8_t buryMode(const Preset& p) {
+    return (p.buryNew ? BURY_NEW : 0) | (p.buryReviews ? BURY_REVIEW : 0) | (p.buryInterday ? BURY_INTERDAY : 0);
+  }
+  // The kind of a card in `queue` that burying hides (0: never, e.g. learning).
+  static uint8_t buryKind(int8_t queue) {
+    return queue == 0 ? BURY_NEW : queue == 2 ? BURY_REVIEW : queue == 3 ? BURY_INTERDAY : 0;
+  }
+  static constexpr size_t MAX_BURIED_NOTES = 500;
+  // Buries the note's cards of `kinds` (memory only: the answer's noteAnswer() saves
+  // it). Returns the kinds newly buried: 0 when all were, or the day's list is full.
+  uint8_t buryNote(int64_t noteId, uint8_t kinds, const AkTiming& t);
+  // Takes back `kinds` that buryNote() added on that `day` (saved by takeBackAnswer();
+  // on Undo, called once its write succeeded).
+  void unburyNote(int64_t noteId, uint8_t kinds, uint32_t day);
+  // Whether the note's card in `queue` is buried today (a list from before a new
+  // day `t` buries nothing).
+  bool buried(int64_t noteId, int8_t queue, const AkTiming& t) const;
   // Takes the cards out of the practice list with one state save, keeps in `cards`
   // only those that were there, and returns the reader's day of that list.
   uint32_t removeMistakes(std::vector<MistakeRef>& cards, const AkTiming& t);
@@ -237,6 +268,11 @@ class Store {
 
  private:
   bool openCardsAt(uint32_t first, HalFile& f) const;
+  // Anki unburies every buried card when the day rolls over (rslib/src/scheduler/
+  // bury_and_suspend.rs unbury_on_day_rollover): a card exported buried (queue -2
+  // or -3) is read with its queue restored once the export's day is over.
+  bool unburyExported(const AkTiming& t) const { return t.days_elapsed > exportDay_; }
+  static void restoreBuried(AkCard& c);
   void rollDay(const AkTiming& t);
   void loadState();
   bool saveState() const;
@@ -261,6 +297,13 @@ class Store {
   int64_t exportedAt_ = 0;
   uint32_t exportDay_ = 0;
   uint32_t todayDay_ = 0;
+  struct BuriedNote {
+    int64_t noteId;
+    uint8_t kinds;  // BURY_*
+  };
+  std::vector<BuriedNote> buriedNotes_;  // today's, sorted by note, see buryNote()
+  std::vector<BuriedNote>::iterator findBuried(int64_t noteId);
+  std::vector<BuriedNote>::const_iterator findBuried(int64_t noteId) const;
   // Last seq logged. state.json's copy may lag (answers do not save it): load() takes
   // the highest of it, reviews.log and the merged logs' names.
   uint32_t seq_ = 0;

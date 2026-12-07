@@ -86,8 +86,8 @@ class AnkiReviewActivity final : public Activity {
     bool countedNew = false;
     bool countedReview = false;
     bool addedToPractice = false;
-    bool buried = false;
-    bool good = false;  // practice: answered Good (out of the round), else Again
+    uint8_t buried = 0;  // kinds of the note's cards the answer buried (Store::buryNote)
+    bool good = false;   // practice: answered Good (out of the round), else Again
     // The queues around an answer, for Undo while they were not rebuilt since
     // (queueGen): whether the answer put the card back into learning_, and what
     // showNext() then took off the queues.
@@ -170,8 +170,8 @@ class AnkiReviewActivity final : public Activity {
   void readAhead();
   bool flushWrites();
   bool writesPending() const { return pending_.kind != PendingWrite::Kind::None; }
-  bool buriesSiblings(const anki::CardRecord& rec) const;
-  bool buried(int64_t noteId) const;  // a sibling of a card answered this session
+  uint8_t buryKinds(const anki::CardRecord& rec) const;  // what answering it buries
+  bool buried(const anki::CardRecord& rec) const;        // a sibling of a card answered today
   bool showCard(uint32_t index, const ScreenKey* resume = nullptr, bool revealed = false);
   void reveal();
   void answer(bool good);
@@ -210,7 +210,6 @@ class AnkiReviewActivity final : public Activity {
   // interday learning and new cards) in the order the deck options give.
   std::vector<Pending> learning_;
   std::vector<Pending> main_;
-  std::vector<int64_t> buriedNotes_;
   uint32_t queueGen_ = 0;  // bumped by buildQueue()
   bool logTaken_ = false;  // takeNext() records into undo_.back().taken
 
@@ -260,7 +259,7 @@ class AnkiReviewActivity final : public Activity {
     AkTiming t{};
     bool mistake = false;
     bool done = false;  // Practiced
-    UndoEntry undone;  // Undo, UndoDelete
+    UndoEntry undone;   // Undo, UndoDelete
   };
   PendingWrite pending_;
   void setPending(PendingWrite::Kind kind, uint32_t index, const anki::CardRecord& card);
@@ -275,9 +274,10 @@ class AnkiReviewActivity final : public Activity {
   // the panel. loop() takes subjectOnPanel() when it reads a press, before waiting
   // for the drawing: Again/Good/reveal pressed before that card or end screen was
   // on the panel (a fast press after the last answer), and any press on a menu not
-  // yet drawn, are dropped, never kept; Back then opens the menu instead of leaving
-  // an unseen end screen. Once seen, presses count at once (rating before the answer
-  // is fully drawn too). Opening the menu, pages, Undo, leaving: always.
+  // yet drawn, are dropped, never kept; the X4 Pro back gesture then opens the menu
+  // instead of leaving an unseen end screen. Once seen, presses count at once
+  // (rating before the answer is fully drawn too). Opening the menu, pages, Undo,
+  // leaving: always.
   std::atomic<uint32_t> subject_{0};
   std::atomic<uint32_t> drawnSubject_{0};
   bool subjectOnPanel() const { return drawnSubject_ == subject_; }

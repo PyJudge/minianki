@@ -59,6 +59,9 @@ miniAnki는 Xteink 리더기(X3, X4, X4 Classic, X4 Pro)에서 Anki 덱을 공�
 | 메뉴(플래그, 노트 삭제, 덱 나가기) | `Menu`를 누름 | 아래 첫 번째 버튼 |
 | 긴 카드 스크롤 | 위아래로 스와이프 | 위·아래 옆 버튼 |
 
+더 공부할 카드가 없으면 `Again`과 `Good` 자리가 모두 `Exit`으로 바뀌고, 누르면 덱 목록으로 돌아갑니다.
+`Menu`는 메뉴(되돌릴 것이 있으면 되돌리기, 덱 나가기)를 엽니다.
+
 <p align="center"><img src="docs/media/buttons.gif" alt="X4 Classic에서 버튼으로 공부하는 모습" width="260"></p>
 
 버튼형 리더기의 덱 목록에서는 옆 버튼으로 덱을 고르고 `Confirm`으로 엽니다. `Left`를 누르면 메뉴(컴퓨터 연결,

@@ -208,22 +208,20 @@ bool AnkiReviewActivity::buildQueue(const int64_t dropNote, std::vector<uint32_t
   next_.index = NO_CARD;
   current_ = NO_CARD;  // no card answered yet: nextQueue() holds none back
   pickAt_ = t.now;
-  // Candidates of the deck and its subdecks, then Anki's gathering
-  // (rslib/src/scheduler/queue/builder/gathering.rs): interday learning, then
-  // reviews, each by due day then fnvhash(id, mod), then new cards deck by deck by
-  // position and template; a card is taken while its deck and every parent up to
-  // the studied deck have limit left.
+  // Candidates of the deck and its subdecks, then Anki's gathering (see below).
   struct DueCandidate {
     uint32_t index;
     int32_t due;
     uint16_t deck;
     int64_t hash;
+    int64_t note;
   };
   struct NewCandidate {
     uint32_t index;
     int32_t due;
     uint16_t deck;
     uint16_t ord;
+    int64_t note;
   };
   // Anki's "Day" review order: due day, then fnvhash(id, mod).
   const auto byDay = [](const DueCandidate& a, const DueCandidate& b) {
@@ -234,20 +232,12 @@ bool AnkiReviewActivity::buildQueue(const int64_t dropNote, std::vector<uint32_t
     if (a.due != b.due) return a.due < b.due;
     return a.ord != b.ord ? a.ord < b.ord : a.index < b.index;
   };
-  std::vector<DueCandidate> interday;
-  std::vector<DueCandidate> due;
-  std::vector<NewCandidate> fresh;
+  const size_t deckCount = store_.decks().size();
   const std::vector<size_t> tree = store_.subtree(deckIndex_);
-  std::vector<anki::Remaining> limits = store_.sessionLimits(deckIndex_, t);
-  // Limits only go down, so the cards taken from a deck are the first ones of
-  // that deck in order, at most its limit (and the queue cap). Each deck keeps
-  // only those candidates: memory follows each deck's limits, not its size.
   const size_t cap = maxQueue();
-  std::vector<DueCandidate> deckInterday, deckDue;
-  std::vector<NewCandidate> deckFresh;
   // Rank of each deck in tree order, for gathering new cards deck by deck.
-  std::vector<uint16_t> rank(store_.decks().size(), 0);
-  std::vector<bool> inTree(store_.decks().size(), false);
+  std::vector<uint16_t> rank(deckCount, 0);
+  std::vector<bool> inTree(deckCount, false);
   for (size_t i = 0; i < tree.size(); i++) {
     rank[tree[i]] = static_cast<uint16_t>(i);
     inTree[tree[i]] = true;
@@ -255,113 +245,274 @@ bool AnkiReviewActivity::buildQueue(const int64_t dropNote, std::vector<uint32_t
   // The studied decks in tree order, then (for a deletion) the others.
   std::vector<size_t> scan = tree;
   if (noteCards) {
-    for (size_t d = 0; d < store_.decks().size(); d++) {
+    for (size_t d = 0; d < deckCount; d++) {
       if (!inTree[d]) scan.push_back(d);
     }
   }
-  for (const size_t d : scan) {
-    const size_t reviewCap = inTree[d] ? std::min<size_t>(limits[d].review, cap) : 0;
-    const size_t newCap = inTree[d] ? std::min<size_t>(limits[d].newCards, cap) : 0;
-    deckInterday.clear();
-    deckDue.clear();
-    deckFresh.clear();
-    const bool read = store_.forEachCard(d, [&](const uint32_t index, const anki::CardRecord& r) {
-      if (noteCards && r.noteId == dropNote) {
-        noteCards->push_back(index);
-        return;
-      }
-      if (!inTree[d]) return;
-      if ((r.flags & anki::FLAG_DELETED) &&
-          (!restored || std::find(restored->begin(), restored->end(), index) == restored->end())) {
-        return;
-      }
-      const AkCard& c = r.card;
-      const auto deck = static_cast<uint16_t>(d);
-      const bool dueToday = c.due <= static_cast<int32_t>(t.days_elapsed);
-      switch (c.queue) {
-        case 1:
-          if (c.due < t.next_day_at) {
-            pushBounded(learning_, Pending{index, c.due, Kind::Learning, c.reps == 0}, cap);
-          }
-          break;
-        case 2:
-          if (dueToday) {
-            pushBounded(deckDue, DueCandidate{index, c.due, deck, fnvHash(c.id, r.mtime)}, reviewCap, byDay);
-          }
-          break;
-        case 3:
-          if (dueToday) {
-            pushBounded(deckInterday, DueCandidate{index, c.due, deck, fnvHash(c.id, r.mtime)}, reviewCap, byDay);
-          }
-          break;
-        case 0:
-          pushBounded(deckFresh, NewCandidate{index, c.due, deck, r.ord}, newCap, byPosition);
-          break;
-        default:
-          break;
-      }
-    });
-    if (!read) {
-      fail("Cannot read cards.bin");
-      return false;
-    }
-    // Many subdecks add up: a list that cannot grow ends the session with a message.
-    if (!appendChecked(interday, deckInterday) || !appendChecked(due, deckDue) || !appendChecked(fresh, deckFresh)) {
-      fail("Not enough memory for this deck: study its subdecks one at a time.");
-      return false;
-    }
+  // What each deck's options bury while gathering.
+  std::vector<uint8_t> buryMode(deckCount, 0);
+  for (size_t d = 0; d < deckCount; d++) buryMode[d] = anki::Store::buryMode(store_.presetFor(store_.deck(d)));
+  // Limits only go down, so the cards taken from a deck are the first ones of
+  // that deck in order, at most its limit (and the queue cap). Each deck keeps
+  // only that many candidates of each list: memory follows each deck's limits,
+  // not its size. A card Anki buries while gathering does not use the limit, so
+  // a deck whose list was full and lost cards that way is read again with a
+  // larger list (doubled, at most the cap) until none is short.
+  std::vector<anki::Remaining> limits = store_.sessionLimits(deckIndex_, t);
+  std::vector<uint16_t> interdayBound(deckCount, 0), dueBound(deckCount, 0), newBound(deckCount, 0);
+  for (const size_t d : tree) {
+    interdayBound[d] = dueBound[d] = static_cast<uint16_t>(std::min<size_t>(limits[d].review, cap));
+    newBound[d] = static_cast<uint16_t>(std::min<size_t>(limits[d].newCards, cap));
   }
-  std::vector<DueCandidate>().swap(deckInterday);
-  std::vector<DueCandidate>().swap(deckDue);
-  std::vector<NewCandidate>().swap(deckFresh);
-  // The deck and its parents up to the studied deck.
-  const auto path = [&](const size_t deck, auto&& visit) {
-    for (int d = static_cast<int>(deck);; d = store_.parentOf(static_cast<size_t>(d))) {
-      if (d < 0) break;
-      if (!visit(limits[static_cast<size_t>(d)])) return false;
-      if (static_cast<size_t>(d) == deckIndex_) break;
+  // Anki's seen notes while gathering (builder/burying.rs
+  // get_and_update_bury_mode_for_note): the bury modes of the note's cards gathered
+  // so far, sorted by note. Reserved once (no growth): past it, or without the
+  // memory for it, cards are no longer buried this way.
+  struct SeenNote {
+    int64_t note;
+    uint8_t mode;
+  };
+  std::vector<SeenNote> seen;
+  const size_t seenCap = anki::canAllocate(cap * sizeof(SeenNote)) ? cap : 0;
+  seen.reserve(seenCap);
+  // Marks `note` gathered with `mode`; returns the modes of its cards gathered before.
+  const auto gathered = [&seen, seenCap](const int64_t note, const uint8_t mode) -> uint8_t {
+    const auto it =
+        std::lower_bound(seen.begin(), seen.end(), note, [](const SeenNote& s, const int64_t n) { return s.note < n; });
+    if (it != seen.end() && it->note == note) {
+      const uint8_t before = it->mode;
+      it->mode |= mode;
+      return before;
     }
-    return true;
+    if (seen.size() < seenCap) seen.insert(it, SeenNote{note, mode});
+    return 0;
   };
-  // Takes a card of `deck` if it and its parents have limit left.
-  const auto take = [&](const uint16_t deck, const bool isNew) {
-    const bool open = path(deck, [isNew](const anki::Remaining& l) { return (isNew ? l.newCards : l.review) > 0; });
-    if (!open) return false;
-    path(deck, [isNew](anki::Remaining& l) {
-      isNew ? l.takeNew() : l.takeReview();
-      return true;
-    });
-    return true;
-  };
-  std::sort(interday.begin(), interday.end(), byDay);
-  std::sort(due.begin(), due.end(), byDay);
+  std::vector<DueCandidate> interday, due, deckInterday, deckDue;
+  std::vector<NewCandidate> fresh, deckFresh, taken;
   std::vector<Pending> dayLearning, reviews, news;
-  dayLearning.reserve(std::min(interday.size(), cap));
-  reviews.reserve(std::min(due.size(), cap));
-  for (const DueCandidate& c : interday) {
-    if (dayLearning.size() < cap && take(c.deck, false)) dayLearning.push_back({c.index, c.due, Kind::Interday});
-  }
-  for (const DueCandidate& c : due) {
-    if (reviews.size() < cap && take(c.deck, false)) reviews.push_back({c.index, c.due, Kind::Review});
+  std::vector<uint16_t> buriedInterday(deckCount), buriedDue(deckCount), buriedNew(deckCount);
+  std::vector<bool> fullInterday(deckCount), fullDue(deckCount), fullNew(deckCount);
+  // Per deck and list: candidates not yet gathered, and whether the deck could still
+  // take a card right after its last one (limits only go down: if not, the cards past
+  // its list would not have been taken either).
+  std::vector<uint16_t> leftInterday(deckCount), leftDue(deckCount), leftNew(deckCount);
+  std::vector<bool> openInterday(deckCount), openDue(deckCount), openNew(deckCount);
+  // The bounds of the pass before, and whether lists may still grow.
+  std::vector<uint16_t> lastInterdayBound, lastDueBound, lastNewBound;
+  bool grows = true;
+  for (bool firstPass = true;; firstPass = false) {
+    bool outOfMemory = false;
+    learning_.clear();
+    interday.clear();
+    due.clear();
+    fresh.clear();
+    seen.clear();
+    if (!firstPass) limits = store_.sessionLimits(deckIndex_, t);
+    std::fill(buriedInterday.begin(), buriedInterday.end(), 0);
+    std::fill(buriedDue.begin(), buriedDue.end(), 0);
+    std::fill(buriedNew.begin(), buriedNew.end(), 0);
+    for (const size_t d : firstPass ? scan : tree) {  // other decks only for noteCards, collected once
+      deckInterday.clear();
+      deckDue.clear();
+      deckFresh.clear();
+      // A later pass's larger lists: reserved here with the memory checked, so they
+      // never grow (unchecked) while reading; without it, as an append that fails.
+      const auto fits = [](auto& list, const size_t n) {
+        if (list.capacity() >= n) return true;
+        if (!anki::canAllocate(n * sizeof(list[0]))) return false;
+        list.reserve(n);
+        return true;
+      };
+      if (!firstPass &&
+          (!fits(deckInterday, interdayBound[d]) || !fits(deckDue, dueBound[d]) || !fits(deckFresh, newBound[d]))) {
+        if (!grows) {
+          fail("Not enough memory for this deck: study its subdecks one at a time.");
+          return false;
+        }
+        outOfMemory = true;
+        break;
+      }
+      const bool read = store_.forEachCard(d, [&](const uint32_t index, const anki::CardRecord& r) {
+        if (noteCards && r.noteId == dropNote) {
+          if (firstPass) noteCards->push_back(index);
+          return;
+        }
+        if (!inTree[d]) return;
+        if ((r.flags & anki::FLAG_DELETED) &&
+            (!restored || std::find(restored->begin(), restored->end(), index) == restored->end())) {
+          return;
+        }
+        const AkCard& c = r.card;
+        if (store_.buried(r.noteId, c.queue, t)) return;  // a sibling answered today waits until tomorrow
+        const auto deck = static_cast<uint16_t>(d);
+        const bool dueToday = c.due <= static_cast<int32_t>(t.days_elapsed);
+        switch (c.queue) {
+          case 1:
+            if (c.due < t.next_day_at) {
+              pushBounded(learning_, Pending{index, c.due, Kind::Learning, c.reps == 0}, cap);
+              gathered(r.noteId, buryMode[d]);  // all intraday learning is gathered first, never buried
+            }
+            break;
+          case 2:
+            if (dueToday) {
+              pushBounded(deckDue, DueCandidate{index, c.due, deck, fnvHash(c.id, r.mtime), r.noteId}, dueBound[d],
+                          byDay);
+            }
+            break;
+          case 3:
+            if (dueToday) {
+              pushBounded(deckInterday, DueCandidate{index, c.due, deck, fnvHash(c.id, r.mtime), r.noteId},
+                          interdayBound[d], byDay);
+            }
+            break;
+          case 0:
+            pushBounded(deckFresh, NewCandidate{index, c.due, deck, r.ord, r.noteId}, newBound[d], byPosition);
+            break;
+          default:
+            break;
+        }
+      });
+      if (!read) {
+        fail("Cannot read cards.bin");
+        return false;
+      }
+      fullInterday[d] = deckInterday.size() >= interdayBound[d];
+      fullDue[d] = deckDue.size() >= dueBound[d];
+      fullNew[d] = deckFresh.size() >= newBound[d];
+      leftInterday[d] = static_cast<uint16_t>(deckInterday.size());
+      leftDue[d] = static_cast<uint16_t>(deckDue.size());
+      leftNew[d] = static_cast<uint16_t>(deckFresh.size());
+      // Many subdecks add up: a list that cannot grow ends the session with a message
+      // (on a later pass: the lists of the pass before, which fitted, without growing).
+      if (!appendChecked(interday, deckInterday) || !appendChecked(due, deckDue) || !appendChecked(fresh, deckFresh)) {
+        if (firstPass || !grows) {
+          fail("Not enough memory for this deck: study its subdecks one at a time.");
+          return false;
+        }
+        outOfMemory = true;
+        break;
+      }
+    }
+    if (outOfMemory) {
+      interdayBound.swap(lastInterdayBound);
+      dueBound.swap(lastDueBound);
+      newBound.swap(lastNewBound);
+      grows = false;
+      continue;
+    }
+    // The deck and its parents up to the studied deck.
+    const auto path = [&](const size_t deck, auto&& visit) {
+      for (int d = static_cast<int>(deck);; d = store_.parentOf(static_cast<size_t>(d))) {
+        if (d < 0) break;
+        if (!visit(limits[static_cast<size_t>(d)])) return false;
+        if (static_cast<size_t>(d) == deckIndex_) break;
+      }
+      return true;
+    };
+    // Whether a card of `deck` may be taken: it and its parents have limit left.
+    const auto open = [&](const uint16_t deck, const bool isNew) {
+      return path(deck, [isNew](const anki::Remaining& l) { return (isNew ? l.newCards : l.review) > 0; });
+    };
+    const auto take = [&](const uint16_t deck, const bool isNew) {
+      path(deck, [isNew](anki::Remaining& l) {
+        isNew ? l.takeNew() : l.takeReview();
+        return true;
+      });
+    };
+    // After each candidate: past the deck's last one, notes whether it is still open.
+    const auto passed = [&open](const uint16_t deck, const bool isNew, std::vector<uint16_t>& left,
+                                std::vector<bool>& openAfter) {
+      if (left[deck] > 0 && --left[deck] == 0) openAfter[deck] = open(deck, isNew);
+    };
+    std::fill(openInterday.begin(), openInterday.end(), false);
+    std::fill(openDue.begin(), openDue.end(), false);
+    std::fill(openNew.begin(), openNew.end(), false);
+    // Anki's gathering (rslib/src/scheduler/queue/builder/gathering.rs): interday
+    // learning, then reviews, each by due day then fnvhash(id, mod), then new cards
+    // deck by deck by position and template. A card is taken while its deck and
+    // every parent up to the studied deck have limit left, unless a card of its
+    // note gathered before buries it (that card's deck options; then it uses no limit).
+    std::sort(interday.begin(), interday.end(), byDay);
+    std::sort(due.begin(), due.end(), byDay);
+    dayLearning.clear();
+    reviews.clear();
+    dayLearning.reserve(std::min(interday.size(), cap));
+    reviews.reserve(std::min(due.size(), cap));
+    for (const DueCandidate& c : interday) {
+      if (dayLearning.size() < cap && open(c.deck, false)) {
+        if (gathered(c.note, buryMode[c.deck]) & anki::Store::BURY_INTERDAY) {
+          buriedInterday[c.deck]++;
+        } else {
+          take(c.deck, false);
+          dayLearning.push_back({c.index, c.due, Kind::Interday});
+        }
+      }
+      passed(c.deck, false, leftInterday, openInterday);
+    }
+    for (const DueCandidate& c : due) {
+      if (reviews.size() < cap && open(c.deck, false)) {
+        if (gathered(c.note, buryMode[c.deck]) & anki::Store::BURY_REVIEW) {
+          buriedDue[c.deck]++;
+        } else {
+          take(c.deck, false);
+          reviews.push_back({c.index, c.due, Kind::Review});
+        }
+      }
+      passed(c.deck, false, leftDue, openDue);
+    }
+    // New cards deck by deck (Anki's default "Deck" gather order), each by position
+    // and template, then sorted by template keeping that order (default "Template",
+    // builder/sorting.rs).
+    std::sort(fresh.begin(), fresh.end(), [&rank, &byPosition](const NewCandidate& a, const NewCandidate& b) {
+      return rank[a.deck] != rank[b.deck] ? rank[a.deck] < rank[b.deck] : byPosition(a, b);
+    });
+    taken.clear();
+    taken.reserve(std::min(fresh.size(), cap));
+    for (const NewCandidate& c : fresh) {
+      if (taken.size() < cap && open(c.deck, true)) {
+        if (gathered(c.note, buryMode[c.deck]) & anki::Store::BURY_NEW) {
+          buriedNew[c.deck]++;
+        } else {
+          take(c.deck, true);
+          taken.push_back(c);
+        }
+      }
+      passed(c.deck, true, leftNew, openNew);
+    }
+    // A deck whose full list lost cards to burying and could still take a card after
+    // its last one (it and its parents had limit left then): read again with more.
+    bool again = false;
+    lastInterdayBound = interdayBound;
+    lastDueBound = dueBound;
+    lastNewBound = newBound;
+    const auto grow = [&again, cap](uint16_t& bound, const bool full, const uint16_t lost, const bool open) {
+      if (!full || lost == 0 || !open || bound >= cap) return;
+      bound = static_cast<uint16_t>(std::min<size_t>(cap, std::max<size_t>(2u * bound, bound + lost)));
+      again = true;
+    };
+    for (const size_t d : tree) {
+      grow(interdayBound[d], fullInterday[d], buriedInterday[d], openInterday[d]);
+      grow(dueBound[d], fullDue[d], buriedDue[d], openDue[d]);
+      grow(newBound[d], fullNew[d], buriedNew[d], openNew[d]);
+    }
+    if (!grows || !again) break;
+    // The next pass makes these again: free them while it reads.
+    std::vector<Pending>().swap(dayLearning);
+    std::vector<Pending>().swap(reviews);
+    std::vector<NewCandidate>().swap(taken);
   }
   std::vector<DueCandidate>().swap(interday);
   std::vector<DueCandidate>().swap(due);
-  // New cards deck by deck (Anki's default "Deck" gather order), each by position
-  // and template, then sorted by template keeping that order (default "Template",
-  // builder/sorting.rs).
-  std::sort(fresh.begin(), fresh.end(), [&rank, &byPosition](const NewCandidate& a, const NewCandidate& b) {
-    return rank[a.deck] != rank[b.deck] ? rank[a.deck] < rank[b.deck] : byPosition(a, b);
-  });
-  std::vector<NewCandidate> taken;
-  taken.reserve(std::min(fresh.size(), cap));
-  for (const NewCandidate& c : fresh) {
-    if (taken.size() < cap && take(c.deck, true)) taken.push_back(c);
-  }
+  std::vector<DueCandidate>().swap(deckInterday);
+  std::vector<DueCandidate>().swap(deckDue);
   std::vector<NewCandidate>().swap(fresh);
+  std::vector<NewCandidate>().swap(deckFresh);
+  std::vector<SeenNote>().swap(seen);
   std::stable_sort(taken.begin(), taken.end(),
                    [](const NewCandidate& a, const NewCandidate& b) { return a.ord < b.ord; });
   news.reserve(taken.size());
   for (const NewCandidate& c : taken) news.push_back({c.index, c.due, Kind::New});
+  std::vector<NewCandidate>().swap(taken);
   // The main queue as the studied deck's options mix it (as Anki does).
   const anki::Preset& preset = store_.presetFor(store_.deck(deckIndex_));
   main_ = mixQueues(mixQueues(reviews, dayLearning, preset.interdayMix), news, preset.newMix);
@@ -416,15 +567,20 @@ bool AnkiReviewActivity::takeNext(uint32_t& index) {
   return true;
 }
 
-// Anki's "bury siblings": answering this card hides the rest of its note until tomorrow.
-bool AnkiReviewActivity::buriesSiblings(const anki::CardRecord& rec) const {
-  const anki::Preset& preset = store_.presetFor(store_.deck(rec.deck));
+// Anki's "bury siblings" (rslib/src/scheduler/bury_and_suspend.rs bury_siblings): any
+// answer hides the note's other cards of the kinds its deck's options bury, except
+// kinds Anki gathers before the answered card's (order: learning, interday learning,
+// reviews, new).
+uint8_t AnkiReviewActivity::buryKinds(const anki::CardRecord& rec) const {
   const int8_t q = rec.card.queue;
-  return (q == 0 && preset.buryNew) || (q == 2 && preset.buryReviews) || (q == 3 && preset.buryInterday);
+  uint8_t gatheredLater = anki::Store::BURY_NEW;
+  if (q == 1 || q == 2 || q == 3) gatheredLater |= anki::Store::BURY_REVIEW;
+  if (q == 1 || q == 3) gatheredLater |= anki::Store::BURY_INTERDAY;
+  return anki::Store::buryMode(store_.presetFor(store_.deck(rec.deck))) & gatheredLater;
 }
 
-bool AnkiReviewActivity::buried(const int64_t noteId) const {
-  return std::find(buriedNotes_.begin(), buriedNotes_.end(), noteId) != buriedNotes_.end();
+bool AnkiReviewActivity::buried(const anki::CardRecord& rec) const {
+  return store_.buried(rec.noteId, rec.card.queue, store_.timingNow());
 }
 
 // Reads the next card while this one is studied, so answering shows it at once.
@@ -445,7 +601,7 @@ void AnkiReviewActivity::readAhead() {
     if (!store_.readCard(index, rec)) return;
     // A sibling this card buries (or one already buried) is left to showNext(),
     // which skips it as it always has.
-    if (rec.card.queue != 1 && ((buriesSiblings(record_) && rec.noteId == record_.noteId) || buried(rec.noteId))) {
+    if ((rec.noteId == record_.noteId && (buryKinds(record_) & anki::Store::buryKind(rec.card.queue))) || buried(rec)) {
       return;
     }
   }
@@ -570,7 +726,7 @@ void AnkiReviewActivity::showNext() {
     } else if (!store_.readCard(index, peek)) {
       return fail("Cannot read cards.bin");
     }
-    if (peek.card.queue != 1 && buried(peek.noteId)) continue;
+    if (buried(peek)) continue;
     showCard(index);
     return;
   }
@@ -921,7 +1077,7 @@ void AnkiReviewActivity::answer(const bool good) {
   u.before = record_;
   u.countedNew = q == 0;
   u.countedReview = q == 2 || q == 3;
-  u.buried = buriesSiblings(record_);
+  u.buried = store_.buryNote(record_.noteId, buryKinds(record_), t);
   u.queueGen = queueGen_;
   setPending(PendingWrite::Kind::Answer, current_, after);
   pending_.rating = rating;
@@ -930,7 +1086,6 @@ void AnkiReviewActivity::answer(const bool good) {
   pending_.rl = rl;
   pending_.t = t;
   pending_.mistake = !good;
-  if (u.buried) buriedNotes_.push_back(record_.noteId);
   u.requeued = after.card.queue == 1 && after.card.due < t.next_day_at;
   if (u.requeued) {
     const Pending p{current_, after.card.due};
@@ -987,12 +1142,13 @@ bool AnkiReviewActivity::flushWrites() {
       // The log first: the PC merge trusts it, cards.bin is only the reader's copy.
       UndoEntry& u = undo_.back();
       if (!store_.appendAnswer(p.card, p.rating, p.answeredMs, p.takenMs, p.rl) || !store_.writeCard(p.index, p.card)) {
+        store_.unburyNote(u.before.noteId, u.buried, u.day);
         undo_.pop_back();  // a failed write is not undoable
         break;
       }
       u.seq = store_.lastSeq();
       u.addedToPractice =
-          store_.noteAnswer(u.deck, u.countedNew || u.countedReview, u.countedNew, p.mistake, u.index, p.t);
+          store_.noteAnswer(u.deck, u.countedNew || u.countedReview, u.countedNew, p.mistake, u.index, u.buried, p.t);
       return true;
     }
     case K::Delete: {
@@ -1015,7 +1171,9 @@ bool AnkiReviewActivity::flushWrites() {
     case K::Undo: {
       const UndoEntry& u = p.undone;
       if (!store_.writeCard(p.index, p.card) || !store_.appendUndo(u.seq)) break;
-      store_.takeBackAnswer(u.deck, u.countedNew || u.countedReview, u.countedNew, u.addedToPractice, u.index, u.day);
+      store_.unburyNote(u.before.noteId, u.buried, u.day);  // after the write: a failed undo keeps the answer
+      store_.takeBackAnswer(u.deck, u.countedNew || u.countedReview, u.countedNew, u.addedToPractice, u.index, u.day,
+                            u.buried);
       pending_.undone = UndoEntry{};
       return true;
     }
@@ -1170,7 +1328,6 @@ void AnkiReviewActivity::undo() {
     const uint16_t flags = rec.flags;
     rec = u.before;
     rec.flags = flags;
-    if (u.buried && !buriedNotes_.empty() && buriedNotes_.back() == u.before.noteId) buriedNotes_.pop_back();
   }
   // Anki rebuilds the queues after undoing a deletion, and here also when they
   // were rebuilt since the answer (a deletion or its undo).
@@ -1311,8 +1468,8 @@ void AnkiReviewActivity::loop() {
   }
   switch (action) {
     case Action::Menu:
-      if (!onCard() && !touchBarMenuTap_ && seen) {
-        leave();  // Back / back gesture on an end screen leaves at once (on one not yet seen: the menu)
+      if (!onCard() && touch_ && !touchBarMenuTap_ && seen) {
+        leave();  // the back gesture on a seen end screen leaves; Menu (box or key) opens the menu
         return;
       }
       menuOpen_ = true;
@@ -1360,7 +1517,10 @@ void AnkiReviewActivity::loop() {
     }
     case Action::Again:
     case Action::Good:
-      if (!canRate()) return;
+      if (!canRate()) {
+        leave();  // an end screen with nothing to practise: either key goes back to the deck list
+        return;
+      }
       if (phase_ == Phase::Question) {
         reveal();
       } else if (phase_ == Phase::Answer) {
@@ -1644,6 +1804,9 @@ void AnkiReviewActivity::render(RenderLock&&) {
 
   const bool canRate = onCard() || (phase_ == Phase::PracticeDone && mistakes > 0);
   const char* goodLabel = phase_ == Phase::PracticeDone ? "Exit" : "Good";  // practice over: Good leaves
+  // An end screen with nothing to practise: both keys go back to the deck list.
+  const char* againHint = canRate ? "Again" : "Exit";
+  const char* goodHint = canRate ? goodLabel : "Exit";
   if (touch_ && !menuOpen_) {
     // Touch boards: own buttons, next intervals on a second line inside.
     char again[12] = "", good[12] = "";
@@ -1651,7 +1814,7 @@ void AnkiReviewActivity::render(RenderLock&&) {
       anki::formatInterval(intervals_[0], again, sizeof(again));
       anki::formatInterval(intervals_[2], good, sizeof(good));
     }
-    const char* labels[4] = {"Menu", canUndo() ? "Undo" : "", canRate ? "Again" : "", canRate ? goodLabel : ""};
+    const char* labels[4] = {"Menu", canUndo() ? "Undo" : "", againHint, goodHint};
     const char* notes[4] = {"", "", again, good};
     drawTouchBar(labels, notes);
     shown();
@@ -1686,8 +1849,7 @@ void AnkiReviewActivity::render(RenderLock&&) {
     shown();
     return;
   }
-  const auto labels =
-      mappedInput.mapLabels("Menu", canUndo() ? "Undo" : "", canRate ? "Again" : "", canRate ? goodLabel : "");
+  const auto labels = mappedInput.mapLabels("Menu", canUndo() ? "Undo" : "", againHint, goodHint);
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   shown();
 }
