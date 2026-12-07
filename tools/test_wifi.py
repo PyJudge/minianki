@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_merge_edges import Reader  # noqa: E402
 from x4proanki import wifi  # noqa: E402
-from x4proanki.exporter import PendingReviewsError, export_decks  # noqa: E402
+from x4proanki.exporter import PendingReviewsError, export_decks, export_needed  # noqa: E402
 from x4proanki.merger import merge_log  # noqa: E402
 
 ok = True
@@ -165,6 +165,7 @@ def main() -> int:
         n["Front"], n["Back"] = f"q{i}", f"a{i} <img src=dot.png>" if i == 0 else f"a{i}"
         col.add_note(n, did)
     cids = sorted(col.find_cards('"deck:W"'))
+    time.sleep(1.1)  # notes added in an earlier second than the export (export_needed)
 
     sd = os.path.join(tmp, "reader-sd")
     os.makedirs(os.path.join(sd, "books"))
@@ -219,6 +220,8 @@ def main() -> int:
     check(any(n.startswith("reviews.merged-") for n in names), "merged log on the reader")
     check("state.json" in names, "merge keeps the reader's state.json")
     check(len(FakeReader.uploads) == 1, "merge sends only the merged log")
+    check(export_needed(col, staging, state, [did], []) == [],
+          f"reader reviews only: decks not made again ({export_needed(col, staging, state, [did], [])})")
     check(col.db.scalar("select count() from revlog") == 2, "two reviews in Anki")
 
     # Merging again changes nothing.

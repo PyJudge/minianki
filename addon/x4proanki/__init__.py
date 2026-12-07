@@ -27,7 +27,7 @@ if mw is not None:
     from aqt.utils import askUser, showInfo, showWarning
 
     from . import fmt, readerdecks
-    from .exporter import ExportError, export_decks, restore_interrupted
+    from .exporter import ExportError, export_decks, export_needed, restore_interrupted
     from .merger import MergeWriteError, merge_log, pending_count
     from .wifi import DEFAULT_HOST, Device, WifiError, pull, push
 
@@ -389,10 +389,36 @@ if mw is not None:
         def merged(rep) -> None:
             mw.reset()
             _did(f"Added {rep.reviews} reviews to Anki" if rep.reviews else "No new reviews to add")
-            _write(dev, root, rd, rep)
+            try:
+                why = export_needed(mw.col, root, _state_dir(), rd.roots, rd.excluded, device=_device())
+            except Exception as e:  # noqa: BLE001 — cannot tell: make the export again
+                why = [f"could not compare with the reader's export ({e})"]
+            if why:
+                rep.resent_because = why
+                _write(dev, root, rd, rep)
+            else:
+                _keep(dev, root, rd, rep)
 
         _step(f"Adding the {_dev()}'s reviews to Anki...",
               lambda _progress: merge_log(mw.col, root, _state_dir(), before_write=backup), merged, failed)
+
+    def _keep(dev: Device | None, root: str, rd, rep) -> None:
+        """Anki has nothing new for the reader's decks: they stay as they are. Only
+        the merged log goes back (Wi-Fi), as the reader counts on from it."""
+        if dev is None:
+            _done_summary(rep, None, None, rd, kept=True)
+            return
+
+        def sent(n: int) -> None:
+            _did(f"Sent {n} changed files to the {_dev()}")
+            _done_summary(rep, None, n, rd, kept=True)
+
+        def push_failed(e: Exception) -> None:
+            rep.notes.append(f"The reviews are in Anki, but the {_dev()} was not updated ({e}). Sync again "
+                             "over Wi-Fi: reviews already added are not counted twice.")
+            _done_summary(rep, None, None, rd)
+
+        _step(f"Sending to the {_dev()}...", lambda progress: push(dev, root, progress=progress), sent, push_failed)
 
     def _write(dev: Device | None, root: str, rd, rep, discard: bool = False) -> None:
         """The reader's decks with their current schedule into the staging folder or
@@ -431,7 +457,7 @@ if mw is not None:
                                             discard_pending=discard, progress=progress, device=_device()),
               written, write_failed)
 
-    def _done_summary(rep, exp, sent: int | None, rd) -> None:
+    def _done_summary(rep, exp, sent: int | None, rd, kept: bool = False) -> None:
         lines = []
         if rep is not None and (rep.reviews or rep.notes_deleted):
             lines.append(f"Added {rep.reviews} reviews from the {_dev()} (a backup was made first).")
@@ -442,10 +468,18 @@ if mw is not None:
             lines.append(f"Notes deleted on the {_dev()}, now deleted in Anki: {rep.notes_deleted}")
         elif rep is not None:
             lines.append(f"No new reviews on the {_dev()}.")
+        if kept:
+            names = [mw.col.decks.name(d) for d in rd.roots if mw.col.decks.get(d, default=False)]
+            sent_text = " (sent: only the merged review log)" if sent else ""
+            lines.append(f"On the {_dev()}: {', '.join(names) if names else 'no decks'} — unchanged, nothing new in "
+                         f"Anki for them{sent_text}.")
         if exp is not None:
             names = exp.deck_names
             where = f"sent to the {_dev()} ({sent} changed files)" if sent is not None else "written to the SD card"
             lines.append(f"On the {_dev()}: {', '.join(names) if names else 'no decks'} — {where}.")
+            why = rep.resent_because if rep is not None else None
+            if why:
+                lines.append("Made again because: " + "; ".join(why) + ".")
             lines.append(_export_summary(exp))
         notes = [n for n in (rep.notes if rep is not None else []) if not n.startswith("No reviews.log")]
         showInfo("\n".join(lines) + "".join("\n\n" + n for n in notes))

@@ -98,6 +98,17 @@ def preset_json(col, conf: dict) -> dict:
     }
 
 
+def deck_preset_json(col, deck: dict) -> dict:
+    """The preset object a deck's cards are scheduled with: its deck options, with the
+    deck's own desired retention ("This deck", stored in percent) when it has one, as
+    Anki answers with home_deck.effective_desired_retention (rslib decks/mod.rs)."""
+    p = preset_json(col, col.decks.config_dict_for_deck_id(deck["id"]))
+    own = deck.get("desiredRetention")
+    if isinstance(own, (int, float)) and not isinstance(own, bool):
+        p["desired_retention"] = own / 100.0
+    return p
+
+
 # AkConfig field <- export.json preset key
 _CONFIG_FIELDS = {
     "fsrs_enabled": "fsrs", "fsrs_short_term_with_steps": "short_term_with_steps", "leech_suspend": "leech_suspend",

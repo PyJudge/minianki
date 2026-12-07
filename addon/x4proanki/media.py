@@ -52,6 +52,18 @@ _DOT_TABLES = tuple(tuple(bytes(_dot(g, x, y) << (6 - 2 * x) for g in range(256)
 OCCLUSION_STYLE = {"active": ("#606060", 3), "inactive": ("#d0d0d0", 2), "highlight": (None, 4)}
 
 
+def source_hash(media_dir: str, name: str) -> str | None:
+    """SHA-1 of a media file's content, None when it is missing."""
+    h = hashlib.sha1()
+    try:
+        with open(os.path.join(media_dir, name), "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 16), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
 def _gray_bytes(img) -> bytes:
     """The pixels of a Grayscale8 image, rows padded to bytesPerLine()."""
     return bytes(img.constBits().asarray(img.sizeInBytes()))
@@ -66,6 +78,8 @@ class MediaWriter:
         self.bytes_written = 0
         self.missing = 0
         self.occlusions: dict[str, tuple[str, tuple]] = {}
+        # Media file -> source_hash() as converted (None: missing), for exporter.export_needed.
+        self.sources: dict[str, str | None] = {}
         os.makedirs(out_dir, exist_ok=True)
         fontgen.ensure_app()  # QPainter needs an application object outside Anki
 
@@ -89,6 +103,8 @@ class MediaWriter:
         src = os.path.join(self.media_dir, htmlmod.unescape(name))
         out_name = None
         inside = os.path.realpath(src).startswith(os.path.realpath(self.media_dir) + os.sep)
+        if inside and htmlmod.unescape(name) not in self.sources:
+            self.sources[htmlmod.unescape(name)] = source_hash(self.media_dir, htmlmod.unescape(name))
         if inside and os.path.isfile(src):
             st = os.stat(src)
             key = f"{name}|{st.st_size}|{int(st.st_mtime)}|{max_w}x{max_h}|v{CONVERT_VERSION}"

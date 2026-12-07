@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import os
@@ -15,7 +16,7 @@ from dataclasses import dataclass, field
 from . import fmt, fontgen, readerdecks
 from .content import convert_side
 from .media import MediaWriter
-from .merger import pending_count
+from .merger import CONFIG_KEY, parse_log, pending_count
 
 
 class ExportError(Exception):
@@ -130,6 +131,204 @@ def _deck_limit_today(deck: dict, key: str, today: int) -> int | None:
     return None
 
 
+def _deck_limits(deck: dict, today: int) -> dict:
+    # rslib/src/decks/limits.rs current_new_limit / current_review_limit
+    return {
+        "new_limit": _deck_limit(deck, "newLimit"),
+        "rev_limit": _deck_limit(deck, "reviewLimit"),
+        "new_limit_today": _deck_limit_today(deck, "newLimitToday", today),
+        "rev_limit_today": _deck_limit_today(deck, "reviewLimitToday", today),
+    }
+
+
+def _reader_tree(col, roots: list[int], excluded: list[int]) -> tuple[list[int], list[int], set[int]]:
+    """The decks on the reader, then (as _deck_tree) with the parents above them, and those parents.
+    A deck with no cards and none below it on the reader is left out: the reader
+    hides one whose subdecks were all deleted there, so it would only come back empty."""
+    on_reader = readerdecks.included(col, roots, excluded)
+    names = {d: col.decks.name(d) for d in on_reader}
+    has_cards = {d for d in on_reader if col.db.scalar("select 1 from cards where did = ? and odid = 0", d)}
+    on_reader = [d for d in on_reader if any(readerdecks.under(names[c], names[d]) for c in has_cards)]
+    tree, above = _deck_tree(col, on_reader)
+    return on_reader, tree, above
+
+
+def converter_id() -> str:
+    """Fingerprint of the add-on's code: an export made by other code is made again,
+    so a fix in how cards are converted reaches the reader."""
+    h = hashlib.sha1(str(fmt.FORMAT_VERSION).encode())
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in sorted(n for n in os.listdir(here) if n.endswith(".py")):
+        with open(os.path.join(here, name), "rb") as f:
+            h.update(name.encode() + b"\0" + f.read())
+    return h.hexdigest()[:16]
+
+
+def _note_mods(col, nids: list[int]) -> tuple[dict[str, int], dict[str, int]]:
+    """The notes' mods and their note types' mods, keyed by id (str, as in JSON)."""
+    notes: dict[str, int] = {}
+    mids: dict[int, None] = {}
+    for i in range(0, len(nids), 500):
+        part = ",".join(map(str, nids[i:i + 500]))
+        for nid, mid, mod in col.db.all(f"select id, mid, mod from notes where id in ({part})"):
+            notes[str(nid)] = mod
+            mids[mid] = None
+    # From the collection's notetypes table: col.models keeps a cache that Anki clears only
+    # on close, full sync and undo (anki/collection.py), so a note type changed by a normal
+    # sync could read as before. The public API stays the fallback.
+    try:
+        types = dict(col.db.all(f"select id, mtime_secs from notetypes where id in ({','.join(map(str, mids))})")) \
+            if mids else {}
+    except Exception:  # noqa: BLE001 — a collection without that table: ask Anki instead
+        types = {m: (col.models.get(m) or {}).get("mod", 0) for m in mids}
+    return notes, {str(m): types.get(m, 0) for m in mids}
+
+
+KEEP_STATE_DAYS = 30
+
+
+def forget_old_exports(col, keep: str, state_dir: str | None = None) -> None:
+    """Merge state of exports not merged for KEEP_STATE_DAYS (replaced on their reader,
+    or a reader left unsynced) shrinks to its last seq, which alone keeps reviews from
+    being added twice; their snapshot files go too (a merge then reads the reader's
+    cards.bin). The state lives in the collection config, which AnkiWeb syncs."""
+    old = time.time() - KEEP_STATE_DAYS * 86400
+    merged = col.get_config(CONFIG_KEY, {}) or {}
+    slim = {eid: {"seq": st.get("seq", 0), "merged_at": st.get("merged_at", 0)}
+            for eid, st in merged.items() if eid != keep and st.get("merged_at", 0) < old and len(st) > 2}
+    if slim:
+        col.set_config(CONFIG_KEY, {**merged, **slim})
+    folder = os.path.join(state_dir, "exports") if state_dir else None
+    if folder and os.path.isdir(folder):
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            if name != keep + ".json" and name.endswith(".json") and os.path.getmtime(path) < old:
+                os.remove(path)
+
+
+def state_of(col, export_id: str) -> dict:
+    """What the merges of this export recorded (merger.CONFIG_KEY), {} when none."""
+    return (col.get_config(CONFIG_KEY, {}) or {}).get(export_id) or {}
+
+
+def _json_same(a, b) -> bool:
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def export_needed(col, sd_root: str, state_dir: str, roots: list[int], excluded: list[int],
+                  device: str = fmt.DEFAULT_DEVICE) -> list[str]:
+    """Why the reader's decks must be made and sent again after a merge; [] when the
+    export on the reader still holds everything Anki has for them. The reader keeps
+    its own card states (cards.bin), today's counts (state.json) and the merged logs'
+    seq, so after a merge it needs nothing new unless Anki changed something it shows.
+    When in doubt, a reason is given (the export is made again)."""
+    try:
+        with open(os.path.join(sd_root, fmt.SD_DIR, "export.json"), encoding="utf-8") as f:
+            export = json.load(f)
+    except (OSError, ValueError):
+        return ["no export of this collection on the reader"]
+    export_id = export.get("export_id", "")
+    if export.get("collection") != fmt.collection_id(col):
+        return ["the reader holds another collection's export"]
+    if export.get("version") != fmt.FORMAT_VERSION:
+        return ["the reader's export is in an older format"]
+    if export.get("device") != device:
+        return ["the export was made for another reader model"]
+    try:
+        with open(os.path.join(state_dir, "exports", export_id + ".json"), encoding="utf-8") as f:
+            snap = json.load(f)
+    except (OSError, ValueError):
+        return ["this computer has no record of the reader's export"]
+    if snap.get("converter") != converter_id():
+        return ["the add-on changed since the last export"]
+
+    reasons = []
+    if sorted(roots) != sorted(export.get("roots", [])) or sorted(excluded) != sorted(export.get("excluded", [])):
+        reasons.append("decks added to or deleted from the reader")
+    _on_reader, tree, above = _reader_tree(col, roots, excluded)
+    decks = export.get("decks", [])
+    if [d.get("id") for d in decks] != tree:
+        reasons.append("decks added, removed or renamed in Anki")
+    else:
+        today = col.sched.today
+        presets = export.get("presets", [])
+        for did, d in zip(tree, decks):
+            deck = col.decks.get(did)
+            preset = presets[d["preset"]] if 0 <= d.get("preset", -1) < len(presets) else None
+            if (deck["name"] != d.get("name")
+                    or not _json_same(fmt.deck_preset_json(col, deck), preset)
+                    or not _json_same(_deck_limits(deck, today), {k: d.get(k) for k in _deck_limits(deck, today)})):
+                reasons.append("deck names or options changed")
+                break
+    # Today's study counts (they set what the daily limits leave): as exported, plus what
+    # merges added (merger: "studied"); otherwise changed in Anki (studied there, Custom
+    # study extending a limit). On a new day both start from 0.
+    if [d.get("id") for d in decks] == tree:
+        today = col.sched.today
+        added = state_of(col, export_id).get("studied") or {}
+        added = added.get("decks", {}) if added.get("day") == today else {}
+        same_day = export.get("today") == today
+        for did, d in zip(tree, decks):
+            deck = col.decks.get(did)
+            base = [d.get("new_done", 0), d.get("rev_done", 0)] if same_day else [0, 0]
+            plus = added.get(str(did), [0, 0])
+            if [_studied_today(deck, "newToday", today), _studied_today(deck, "revToday", today)] != \
+                    [base[0] + plus[0], base[1] + plus[1]]:
+                reasons.append("today's study counts changed in Anki")
+                break
+    settings = {**fmt.cutoff_json(col), "learn_ahead_secs": col.get_config("collapseTime", 1200),
+                "new_ignores_review_limit": bool(col.get_config("newCardsIgnoreReviewLimit", False)),
+                "apply_all_parent_limits": bool(col.get_config("applyAllParentLimits", False))}
+    if not _json_same(settings, {k: export.get(k) for k in settings}):
+        reasons.append("collection options changed")
+
+    # Cards: changed in Anki since the export or the last merge (mod), added, or gone
+    # other than by a note deleted on the reader.
+    state = state_of(col, export_id)
+    if state.get("anki_kept"):
+        reasons.append(f"{len(state['anki_kept'])} cards changed both in Anki and on the reader (Anki's kept)")
+    snap_cards, mods = snap.get("cards", {}), state.get("mods", {})
+    with_cards = [d for d in tree if d not in above]
+    rows = col.db.all(f"select id, nid, mod, flags from cards where odid = 0 and did in "
+                      f"({','.join(map(str, with_cards))})") if with_cards else []
+    now = {str(cid) for cid, _nid, _mod, _f in rows}
+    changed = sum(1 for cid, _nid, mod, _f in rows
+                  if mods.get(str(cid), (snap_cards.get(str(cid)) or {}).get("mod")) != mod)
+    # Flags: changed in Anki without touching mod (as Anki does; its sync sends them by usn).
+    flags = state.get("flags", {})
+    flagged = sum(1 for cid, _nid, _mod, f in rows
+                  if (f & 0b111) != flags.get(str(cid), (snap_cards.get(str(cid)) or {}).get("flag", f & 0b111)))
+    deleted_here: set[int] = set()
+    for path in readerdecks.logs_of(sd_root, export_id):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            deleted_here.update(de.nid for de in parse_log(f.read(), with_flags=True)[3])
+    gone = sum(1 for cid, c in snap_cards.items() if cid not in now and c.get("nid") not in deleted_here)
+    if changed:
+        reasons.append(f"{changed} cards added or changed in Anki")
+    if flagged:
+        reasons.append(f"{flagged} card flags changed in Anki")
+    if gone:
+        reasons.append(f"{gone} cards deleted or moved away in Anki")
+
+    # Notes and note types: their mod differs from the one recorded at the export (or by
+    # a merge that tagged a leech). Compared for equality, as for cards: an edit made
+    # elsewhere arrives by AnkiWeb with its own, possibly older, mod.
+    notes, note_types = _note_mods(col, sorted({nid for _cid, nid, _mod, _f in rows}))
+    known_notes = {**snap.get("notes", {}), **state.get("notes", {})}
+    edited = sum(1 for nid, mod in notes.items() if known_notes.get(nid) != mod)
+    if edited:
+        reasons.append(f"{edited} notes added or edited in Anki")
+    if note_types != snap.get("notetypes", {}):
+        reasons.append("note types (templates or styling) edited in Anki")
+    # Images: replaced under the same name, or added since (missing at the export).
+    from .media import source_hash
+    media_dir = col.media.dir()
+    images = sum(1 for name, h in (snap.get("media") or {}).items() if source_hash(media_dir, name) != h)
+    if images:
+        reasons.append(f"{images} images changed or added in Anki")
+    return reasons
+
+
 def _last_review_secs(col, cid: int) -> int | None:
     # rslib storage/revlog/time_of_last_review.sql
     v = col.db.scalar(
@@ -202,30 +401,31 @@ def export_decks(col, deck_ids: list[int], sd_root: str, state_dir: str, font_fi
     rep.export_id = secrets.token_hex(8)
     day_start_ms = (col.sched.day_cutoff - 86400) * 1000
     roots, excluded = list(deck_ids), list(excluded)
-    on_reader = readerdecks.included(col, roots, excluded)
-    # A deck with no cards and none below it on the reader is left out: the reader
-    # hides one whose subdecks were all deleted there, so it would only come back empty.
+    on_reader, tree, above = _reader_tree(col, roots, excluded)
     names = {d: col.decks.name(d) for d in on_reader}
-    has_cards = {d for d in on_reader if col.db.scalar("select 1 from cards where did = ? and odid = 0", d)}
-    on_reader = [d for d in on_reader if any(readerdecks.under(names[c], names[d]) for c in has_cards)]
-    tree, above = _deck_tree(col, on_reader)
     rep.deck_names = [names[d] for d in on_reader if not any(names[d].startswith(names[o] + "::")
                                                              for o in on_reader)]  # top decks
     codepoints: set[int] = set()
     css_fonts: Counter[tuple[str, ...]] = Counter()
     presets: list[dict] = []
-    preset_index: dict[int, int] = {}
+    preset_index: dict[str, int] = {}
     decks_json: list[dict] = []
     snapshot: dict[str, dict] = {}
+    # Read before the cards are converted: an edit made meanwhile shows as a newer mod.
+    with_cards = [d for d in tree if d not in above]
+    notes, note_types = _note_mods(col, col.db.list(
+        f"select distinct nid from cards where odid = 0 and did in ({','.join(map(str, with_cards))})")
+        if with_cards else [])
     index = 0
     with open(os.path.join(tmp_dir, "cards.bin"), "wb") as cards_f, \
             open(os.path.join(tmp_dir, "text.bin"), "wb") as text_f:
         for did in tree:
             deck = col.decks.get(did)
-            conf = col.decks.config_dict_for_deck_id(did)
-            if conf["id"] not in preset_index:
-                preset_index[conf["id"]] = len(presets)
-                presets.append(fmt.preset_json(col, conf))
+            preset = fmt.deck_preset_json(col, deck)  # the deck's own desired retention included
+            key = json.dumps(preset, sort_keys=True)
+            if key not in preset_index:
+                preset_index[key] = len(presets)
+                presets.append(preset)
             cids = []
             if did not in above:  # parents above the reader's decks go out without cards
                 rep.skipped_filtered += col.db.scalar("select count() from cards where odid = ?", did)
@@ -261,7 +461,8 @@ def export_decks(col, deck_ids: list[int], sd_root: str, state_dir: str, font_fi
                 flags = fmt.FLAG_MARKED if card.user_flag() else 0
                 cards_f.write(fmt.record_bytes(ak, card.nid, len(decks_json), text_off, flags, card.mod, card.ord))
                 index_of[cid] = index
-                snapshot[str(cid)] = {"mod": card.mod, "rec": fmt.akcard_bytes(ak).hex()}
+                snapshot[str(cid)] = {"mod": card.mod, "nid": card.nid, "did": card.did, "flag": card.user_flag(),
+                                      "rec": fmt.akcard_bytes(ak).hex()}
                 index += 1
             missed = col.db.list(
                 "select cid from revlog where ease = 1 and id >= ? and cid in (select id from cards where did = ?) "
@@ -279,16 +480,12 @@ def export_decks(col, deck_ids: list[int], sd_root: str, state_dir: str, font_fi
                 "id": did,
                 "name": deck["name"],
                 "mistakes": [index_of[c] for c in dict.fromkeys(missed + new_today) if c in index_of],
-                "preset": preset_index[conf["id"]],
+                "preset": preset_index[key],
                 "first": first,
                 "count": index - first,
                 "new_done": _studied_today(deck, "newToday", today),
                 "rev_done": _studied_today(deck, "revToday", today),
-                # rslib/src/decks/limits.rs current_new_limit / current_review_limit
-                "new_limit": _deck_limit(deck, "newLimit"),
-                "rev_limit": _deck_limit(deck, "reviewLimit"),
-                "new_limit_today": _deck_limit_today(deck, "newLimitToday", today),
-                "rev_limit_today": _deck_limit_today(deck, "reviewLimitToday", today),
+                **_deck_limits(deck, today),
             })
     # Card font: every character used, drawn by Qt with the system's fonts.
     codepoints.update(ord(c) for c in "0123456789 Again Good Flag Unflag Practice")
@@ -336,10 +533,14 @@ def export_decks(col, deck_ids: list[int], sd_root: str, state_dir: str, font_fi
     with open(os.path.join(tmp_dir, "export.json"), "w", encoding="utf-8") as f:
         json.dump(export, f, ensure_ascii=False)
 
-    # Snapshot for merging: card state and mod time as exported.
+    # Snapshot for merging: card state and mod time as exported. With it, for
+    # export_needed(): the notes' and note types' mods (read before converting), the
+    # converter that made it and the images used.
     os.makedirs(os.path.join(state_dir, "exports"), exist_ok=True)
     with open(os.path.join(state_dir, "exports", rep.export_id + ".json"), "w", encoding="utf-8") as f:
-        json.dump({"export": export, "cards": snapshot}, f)
+        json.dump({"export": export, "cards": snapshot, "notes": notes, "notetypes": note_types,
+                   "converter": converter_id(), "media": media.sources}, f)
+    forget_old_exports(col, rep.export_id, state_dir)
 
     # Swap in the new export and font. Merged logs are kept (copied, so an
     # interruption still leaves them in the old folder).

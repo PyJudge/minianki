@@ -147,24 +147,25 @@ def main() -> int:
     check(res2.applied == 1, f"clock ahead: applied ({res2})")
     check(col.db.scalar("select count() from revlog where cid=?", cids[5]) == 2, "card 5 has two reviews")
 
-    # Flags carry a time; the later side wins the whole card, as in Anki's sync.
+    # A flag change leaves the card's time as it is, as in Anki (rslib card/mod.rs
+    # set_card_flag): a card changed in Anki keeps Anki's state against a flag set on
+    # the reader, whatever the flag's time; a card unchanged in Anki takes the reader's.
     rep3 = export_decks(col, [did], sd, state)
     a, b, c = cids[0], cids[1], cids[3]
     t0 = int(time.time())
-    col.set_user_flag_for_cards(3, [a])  # Anki: flag on A at t0 - 100 (before the reader)
+    col.set_user_flag_for_cards(3, [a])  # Anki: A changed (flag, and its time moved on)
     col.db.execute("update cards set mod = ? where id = ?", t0 - 100, a)
-    col.set_user_flag_for_cards(3, [b])  # Anki: flag on B at t0 + 100 (after the reader)
-    col.db.execute("update cards set mod = ? where id = ?", t0 + 100, b)
+    col.set_user_flag_for_cards(3, [b])  # Anki: B flagged only (time as exported)
     log = (f"F,{rep3.export_id},1,{a},1,{t0 * 1000}\n"   # reader marks A after Anki's change
-           f"F,{rep3.export_id},2,{b},0,{t0 * 1000}\n"   # reader unmarks B before Anki's change
+           f"F,{rep3.export_id},2,{b},0,{t0 * 1000}\n"   # reader unmarks B
            f"F,{rep3.export_id},3,{c},1\n")               # older firmware: no time; C unchanged in Anki
     open(os.path.join(sd, "anki", "reviews.log"), "w").write(log)
     res3 = merge_log(col, sd, state)
     print(res3)
-    check(col.get_card(a).user_flag() == 1, "reader's later flag wins (A)")
-    check(col.get_card(b).user_flag() == 3, "Anki's later flag wins (B)")
-    check(col.get_card(c).user_flag() == 1, "flag without time on a card unchanged in Anki (C)")
-    check(res3.flags == 2 and res3.revlog_only == 1, f"flag counts ({res3})")
+    check(col.get_card(a).user_flag() == 3, "Anki's change wins over a reader flag (A)")
+    check(col.get_card(b).user_flag() == 3, "Anki's flag wins over a reader flag, same card time (B)")
+    check(col.get_card(c).user_flag() == 1, "reader flag on a card unchanged in Anki (C)")
+    check(res3.flags == 1 and res3.revlog_only == 2, f"flag counts ({res3})")
 
     # A log already merged that is back as reviews.log (the reader kept it when
     # the Sync had no decks to send) does not block the next export.
