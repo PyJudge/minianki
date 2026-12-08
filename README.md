@@ -42,6 +42,8 @@ you had done them there.
    then restart Anki.
 3. **Clock**: on the reader, go to `Settings > System > Clock`, set your time zone and tap `Sync Clock Now` once.
 
+Use the firmware and the add-on of the same release (the add-on checks it when it syncs).
+
 ## Usage
 
 1. On the reader, open `miniAnki` > `Menu` > `Connect to computer` (Wi-Fi or USB drive).

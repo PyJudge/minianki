@@ -41,6 +41,8 @@ miniAnki を使うと、Xteink の電子書籍リーダー（X3、X4、X4 Classi
    からインストールし、Anki を再起動します。
 3. **時計**: リーダーの `Settings > System > Clock` でタイムゾーンを設定し、`Sync Clock Now` を一度押します。
 
+ファームウェアとアドオンは同じリリースのものを使います(同期のときにアドオンが確認します)。
+
 ## 使い方
 
 1. リーダーで `miniAnki` > `Menu` > `Connect to computer` を開きます（Wi-Fi または USB ドライブ）。

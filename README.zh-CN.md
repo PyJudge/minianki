@@ -40,6 +40,8 @@
    然后重启 Anki。
 3. **时钟**：在阅读器的 `Settings > System > Clock` 中设置时区，并点一次 `Sync Clock Now`。
 
+固件和插件请使用同一个发布版本（同步时插件会检查）。
+
 ## 使用方法
 
 1. 在阅读器上打开 `miniAnki` > `Menu` > `Connect to computer`（Wi-Fi 或 USB 驱动器）。

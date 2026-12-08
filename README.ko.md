@@ -41,6 +41,8 @@ miniAnki는 Xteink 리더기(X3, X4, X4 Classic, X4 Pro)에서 Anki 덱을 공�
    설치한 뒤 Anki를 다시 시작합니다.
 3. **시계 맞추기**: 리더기의 `Settings > System > Clock`에서 시간대를 고르고 `Sync Clock Now`를 한 번 누릅니다.
 
+펌웨어와 부가 기능은 같은 릴리스의 것을 씁니다(동기화할 때 부가 기능이 확인합니다).
+
 ## 사용법
 
 1. 리더기에서 `miniAnki` > `Menu` > `Connect to computer`를 누릅니다(Wi-Fi 또는 USB 드라이브).

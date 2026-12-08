@@ -42,6 +42,8 @@ llegan a Anki exactamente como si los hubieras hecho allí.
    `Tools > Add-ons > Install from file...`) y reinicia Anki.
 3. **Reloj**: en el lector, ve a `Settings > System > Clock`, elige tu zona horaria y pulsa `Sync Clock Now` una vez.
 
+Usa el firmware y el complemento de la misma versión (el complemento lo comprueba al sincronizar).
+
 ## Uso
 
 1. En el lector, abre `miniAnki` > `Menu` > `Connect to computer` (Wi-Fi o unidad USB).
