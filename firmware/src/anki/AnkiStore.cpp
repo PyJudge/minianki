@@ -165,6 +165,30 @@ bool readSide(HalFile& f, std::string* out) {
   return !len || f.read(out->data(), len) == static_cast<int>(len);
 }
 
+constexpr const char* NO_MEMORY_ERROR = "Not enough memory: restart the reader";
+
+// How reading a JSON file ended: "not there" and "no memory for it" must not look alike.
+enum class JsonRead : uint8_t {
+  Ok,
+  Missing,   // no such file
+  Unusable,  // empty, longer than the limit, cannot be read, or not JSON
+  NoMemory,  // the file is there, but its text or its document does not fit in memory now
+};
+
+// Reads and parses a file of at most `cap` bytes. Its text is freed on return.
+JsonRead readJson(const char* path, const size_t cap, JsonDocument& doc) {
+  HalFile f;
+  if (!Storage.openFileForRead("ANKI", path, f)) return Storage.exists(path) ? JsonRead::Unusable : JsonRead::Missing;
+  const size_t size = f.isDirectory() ? 0 : f.fileSize();
+  if (size == 0 || size > cap) return JsonRead::Unusable;
+  if (!canAllocate(size)) return JsonRead::NoMemory;  // asked first: a failed allocation stops the device
+  std::string json(size, '\0');
+  if (f.read(json.data(), size) != static_cast<int>(size)) return JsonRead::Unusable;
+  const DeserializationError err = deserializeJson(doc, json);
+  if (err == DeserializationError::NoMemory) return JsonRead::NoMemory;
+  return err == DeserializationError::Ok ? JsonRead::Ok : JsonRead::Unusable;
+}
+
 int64_t daysFromCivil(int64_t y, unsigned m, unsigned d) {
   y -= m <= 2;
   const int64_t era = (y >= 0 ? y : y - 399) / 400;
@@ -186,69 +210,76 @@ int32_t localMinutesWest(const int64_t now) {
 }
 
 bool Store::load() {
-  std::string json;
-  if (!Storage.readFileToString("ANKI", EXPORT_PATH, MAX_EXPORT_JSON, json)) {
-    // The add-on removes export.json before it changes anything the decks are read
-    // with (cards, text, font) and sends it last: deck files without it mean a
-    // transfer that did not finish.
-    const bool unfinished = !Storage.exists(EXPORT_PATH) && (Storage.exists(DECKS_DIR) || Storage.exists(STATE_PATH));
-    error_ = unfinished ? "Transfer not finished: sync again" : "No Anki export on the SD card";
-    return false;
-  }
-  JsonDocument doc;
-  if (deserializeJson(doc, json) != DeserializationError::Ok) {
-    error_ = "Anki export is damaged or too new";
-    return false;
-  }
-  // Version 5: a folder per deck, today's data in state.json only. "roots" and
-  // "excluded" are the add-on's: not used here.
-  const int version = doc["version"] | 0;
-  if (version != FORMAT_VERSION) {
-    error_ = version < FORMAT_VERSION ? "Anki export is too old: sync again" : "Anki export is damaged or too new";
-    return false;
-  }
-  exportId_ = doc["export_id"] | "";
-  exportedAt_ = doc["exported_at"] | int64_t{0};
-  exportDay_ = doc["today"] | 0u;
-  cutoff_.creation_secs = doc["crt"] | int64_t{0};
-  cutoff_.has_creation_mins_west = !doc["creation_mins_west"].isNull();
-  cutoff_.creation_mins_west = doc["creation_mins_west"] | 0;
-  cutoff_.has_rollover_hour = !doc["rollover"].isNull();
-  cutoff_.rollover_hour = doc["rollover"] | 4;
-  newIgnoresReviewLimit_ = doc["new_ignores_review_limit"] | false;
-  applyAllParentLimits_ = doc["apply_all_parent_limits"] | false;
-  learnAheadSecs_ = doc["learn_ahead_secs"] | 1200u;
+  {
+    // In its own block: export.json's document is freed before state.json is read.
+    JsonDocument doc;
+    switch (readJson(EXPORT_PATH, MAX_EXPORT_JSON, doc)) {
+      case JsonRead::Ok:
+        break;
+      case JsonRead::Missing:
+        // The add-on removes export.json before it changes anything the decks are read
+        // with (cards, text, font) and sends it last: deck files without it mean a
+        // transfer that did not finish.
+        error_ = Storage.exists(DECKS_DIR) || Storage.exists(STATE_PATH) ? "Transfer not finished: sync again"
+                                                                         : "No Anki export on the SD card";
+        return false;
+      case JsonRead::NoMemory:
+        error_ = NO_MEMORY_ERROR;
+        return false;
+      case JsonRead::Unusable:
+        error_ = "Anki export is damaged or too new";
+        return false;
+    }
+    // Version 5: a folder per deck, today's data in state.json only. "roots" and
+    // "excluded" are the add-on's: not used here.
+    const int version = doc["version"] | 0;
+    if (version != FORMAT_VERSION) {
+      error_ = version < FORMAT_VERSION ? "Anki export is too old: sync again" : "Anki export is damaged or too new";
+      return false;
+    }
+    exportId_ = doc["export_id"] | "";
+    exportedAt_ = doc["exported_at"] | int64_t{0};
+    exportDay_ = doc["today"] | 0u;
+    cutoff_.creation_secs = doc["crt"] | int64_t{0};
+    cutoff_.has_creation_mins_west = !doc["creation_mins_west"].isNull();
+    cutoff_.creation_mins_west = doc["creation_mins_west"] | 0;
+    cutoff_.has_rollover_hour = !doc["rollover"].isNull();
+    cutoff_.rollover_hour = doc["rollover"] | 4;
+    newIgnoresReviewLimit_ = doc["new_ignores_review_limit"] | false;
+    applyAllParentLimits_ = doc["apply_all_parent_limits"] | false;
+    learnAheadSecs_ = doc["learn_ahead_secs"] | 1200u;
 
-  presets_.clear();
-  for (JsonObjectConst o : doc["presets"].as<JsonArrayConst>()) {
-    Preset p;
-    if (!parsePreset(o, p)) {
-      error_ = "Anki export has invalid FSRS parameters";
-      return false;
+    presets_.clear();
+    for (JsonObjectConst o : doc["presets"].as<JsonArrayConst>()) {
+      Preset p;
+      if (!parsePreset(o, p)) {
+        error_ = "Anki export has invalid FSRS parameters";
+        return false;
+      }
+      presets_.push_back(p);
     }
-    presets_.push_back(p);
-  }
-  decks_.clear();
-  uint32_t first = 0;
-  for (JsonObjectConst o : doc["decks"].as<JsonArrayConst>()) {
-    Deck d;
-    d.name = o["name"] | "";
-    d.id = o["id"] | int64_t{0};
-    d.preset = o["preset"] | 0;
-    d.count = o["count"] | 0u;
-    d.day = o["day"] | exportDay_;
-    d.first = first;
-    first += d.count;
-    const auto limit = [&o](const char* key) { return o[key].isNull() ? -1 : o[key].as<int32_t>(); };
-    d.newLimit = limit("new_limit");
-    d.reviewLimit = limit("rev_limit");
-    d.newLimitToday = limit("new_limit_today");
-    d.reviewLimitToday = limit("rev_limit_today");
-    if (d.preset >= presets_.size()) {
-      error_ = "Anki export refers to a missing preset";
-      return false;
+    decks_.clear();
+    uint32_t first = 0;
+    for (JsonObjectConst o : doc["decks"].as<JsonArrayConst>()) {
+      Deck d;
+      d.name = o["name"] | "";
+      d.id = o["id"] | int64_t{0};
+      d.preset = o["preset"] | 0;
+      d.count = o["count"] | 0u;
+      d.day = o["day"] | exportDay_;
+      d.first = first;
+      first += d.count;
+      const auto limit = [&o](const char* key) { return o[key].isNull() ? -1 : o[key].as<int32_t>(); };
+      d.newLimit = limit("new_limit");
+      d.reviewLimit = limit("rev_limit");
+      d.newLimitToday = limit("new_limit_today");
+      d.reviewLimitToday = limit("rev_limit_today");
+      if (d.preset >= presets_.size()) {
+        error_ = "Anki export refers to a missing preset";
+        return false;
+      }
+      decks_.push_back(std::move(d));
     }
-    decks_.push_back(std::move(d));
   }
   // A clock behind the export time was never set (or lost its battery).
   clockUsable_ = static_cast<int64_t>(time(nullptr)) + 60 >= exportedAt_;
@@ -266,7 +297,10 @@ bool Store::load() {
       }
     }
   }
-  loadState();
+  if (!loadState()) {
+    error_ = NO_MEMORY_ERROR;
+    return false;
+  }
   // A wrong clock must not wipe today's counts and mistakes.
   if (clockUsable_) rollDay(timingNow());
   // Never reuse a seq the log already holds (a U line names the seq it cancels),
@@ -476,29 +510,26 @@ Remaining Store::remaining(const size_t deckIndex, const AkTiming& t) const {
   return r;
 }
 
-std::vector<Remaining> Store::limitTree(const size_t deckIndex, const std::vector<size_t>& tree, const AkTiming& t,
-                                        const bool capByParent) const {
-  // With "apply all parent limits" the root is capped by the decks above it.
-  std::vector<Remaining> out(decks_.size());
-  Remaining root = remaining(deckIndex, t);
-  if (applyAllParentLimits_) {
-    for (int p = parentOf(deckIndex); p >= 0; p = parentOf(static_cast<size_t>(p))) {
-      root.capTo(remaining(static_cast<size_t>(p), t));
-    }
+Remaining Store::cappedByParents(const size_t deckIndex, const AkTiming& t, const bool allParents) const {
+  Remaining r = remaining(deckIndex, t);
+  for (int p = parentOf(deckIndex); allParents && p >= 0; p = parentOf(static_cast<size_t>(p))) {
+    r.capTo(remaining(static_cast<size_t>(p), t));
   }
-  out[deckIndex] = root;
-  for (const size_t i : tree) {  // export order lists a parent before its subdecks
-    if (i == deckIndex) continue;
-    out[i] = remaining(i, t);
-    const int p = parentOf(i);
-    if (capByParent && p >= 0) out[i].capTo(out[static_cast<size_t>(p)]);
-  }
-  return out;
+  return r;
 }
 
 std::vector<Remaining> Store::sessionLimits(const size_t deckIndex, const AkTiming& t) const {
   // LimitTreeMap::build: the studied deck is the root; each child starts capped by its parent.
-  return limitTree(deckIndex, subtree(deckIndex), t, true);
+  // With "apply all parent limits" the root is capped by the decks above it.
+  std::vector<Remaining> out(decks_.size());
+  out[deckIndex] = cappedByParents(deckIndex, t, applyAllParentLimits_);
+  for (const size_t i : subtree(deckIndex)) {  // export order lists a parent before its subdecks
+    if (i == deckIndex) continue;
+    out[i] = remaining(i, t);
+    const int p = parentOf(i);
+    if (p >= 0) out[i].capTo(out[static_cast<size_t>(p)]);
+  }
+  return out;
 }
 
 size_t Store::subtreeMistakes(const size_t deckIndex, const AkTiming& t) {
@@ -516,14 +547,16 @@ struct RawCounts {
 };
 }  // namespace
 
-DueCounts Store::subtreeCounts(const size_t deckIndex, const AkTiming& t) const {
+std::vector<DueCounts> Store::deckCounts(const AkTiming& t) const {
   // rslib/src/decks/tree.rs sum_counts_and_apply_limits_v3: a deck's counts are
   // its own cards plus its subdecks' capped counts, capped by its own limits.
-  const std::vector<size_t> tree = subtree(deckIndex);
-  // Own cards first; then each subdeck's capped counts are added to its parent.
+  std::vector<DueCounts> out(decks_.size());
   std::vector<RawCounts> sum(decks_.size());
   const int64_t learnCutoff = t.now + learnAheadSecs_;
-  for (const size_t i : tree) {
+  // Subdecks come after their parent in export order: from the end, a deck's
+  // subdecks have added their counts to it before its turn.
+  for (size_t i = decks_.size(); i-- > 0;) {
+    if (hidden_[i]) continue;
     RawCounts& c = sum[i];
     forEachCard(i, [&](uint32_t, const CardRecord& r) {
       if (r.flags & FLAG_DELETED) return;
@@ -545,15 +578,8 @@ DueCounts Store::subtreeCounts(const size_t deckIndex, const AkTiming& t) const 
           break;
       }
     });  // an unreadable cards.bin counts what was read
-  }
-  // Parent limits flow down only with "apply all parent limits" (deck_tree's parent_limits).
-  const std::vector<Remaining> limits = limitTree(deckIndex, tree, t, applyAllParentLimits_);
-  // Children come after their parent in export order: sum from the end.
-  DueCounts out;
-  for (auto it = tree.rbegin(); it != tree.rend(); ++it) {
-    const size_t i = *it;
-    const Remaining& rem = limits[i];
-    RawCounts c = sum[i];
+    // Parent limits flow down only with "apply all parent limits" (deck_tree's parent_limits).
+    const Remaining rem = cappedByParents(i, t, applyAllParentLimits_);
     // NodeCountsV3::capped
     c.interdayLearning = std::min(c.interdayLearning, rem.review);
     uint32_t reviewsLeft = rem.review - c.interdayLearning;
@@ -563,12 +589,9 @@ DueCounts Store::subtreeCounts(const size_t deckIndex, const AkTiming& t) const 
       reviewsLeft -= c.review;
       c.newCards = std::min(c.newCards, reviewsLeft);
     }
-    if (i == deckIndex) {
-      out.newCards = c.newCards;
-      out.reviews = c.review;
-      out.learning = c.intradayLearning + c.interdayLearning;
-      continue;
-    }
+    out[i].newCards = c.newCards;
+    out[i].reviews = c.review;
+    out[i].learning = c.intradayLearning + c.interdayLearning;
     const int p = parentOf(i);
     if (p >= 0) {
       RawCounts& s = sum[static_cast<size_t>(p)];
@@ -795,21 +818,28 @@ const std::vector<uint32_t>& Store::mistakes(const size_t deckIndex, const AkTim
   return decks_[deckIndex].mistakes;
 }
 
-void Store::loadState() {
+bool Store::loadState() {
   // Today's data lives here only (the add-on writes the first one with the export).
-  // Without it, or with another export's, the day starts empty.
-  std::string json;
-  if (!Storage.readFileToString("ANKI", STATE_PATH, MAX_STATE_JSON, json)) return;
+  // Without it, with another export's or with a damaged one, the day starts empty.
   JsonDocument doc;
-  if (deserializeJson(doc, json) != DeserializationError::Ok || std::string(doc["export_id"] | "") != exportId_) {
-    return;
+  switch (readJson(STATE_PATH, MAX_STATE_JSON, doc)) {
+    case JsonRead::Ok:
+      break;
+    case JsonRead::Missing:
+    case JsonRead::Unusable:
+      return true;
+    case JsonRead::NoMemory:
+      return false;
   }
+  if (std::string(doc["export_id"] | "") != exportId_) return true;
   seq_ = doc["seq"] | 0u;
   todayDay_ = doc["day"] | exportDay_;
   buriedNotes_.clear();
   const JsonArrayConst buried = doc["buried"].as<JsonArrayConst>();
-  if (buried.size() && canAllocate(std::min(buried.size(), MAX_BURIED_NOTES) * sizeof(BuriedNote))) {
-    buriedNotes_.reserve(std::min(buried.size(), MAX_BURIED_NOTES));
+  const size_t buriedCount = std::min(buried.size(), MAX_BURIED_NOTES);
+  if (buriedCount) {
+    if (!canAllocate(buriedCount * sizeof(BuriedNote))) return false;
+    buriedNotes_.reserve(buriedCount);
   }
   for (JsonVariantConst b : buried) {  // note id * 8 + kinds: one JSON value each (see saveState())
     const int64_t v = b.as<int64_t>();
@@ -835,6 +865,7 @@ void Store::loadState() {
     readList(o["mistakes"].as<JsonArrayConst>(), d.mistakes);
     readList(o["practiced"].as<JsonArrayConst>(), d.practiced);
   }
+  return true;
 }
 
 bool Store::saveState() const {

@@ -109,6 +109,7 @@ void AnkiDecksActivity::refreshCounts() {
     row.sectionHeading = heading;
     rows_.push_back(row);
   };
+  const std::vector<anki::DueCounts> counts = store_->deckCounts(t);
   for (const size_t i : deckRows_) {
     const std::string& name = decks[i].name;
     size_t parentLen = 0;
@@ -122,7 +123,7 @@ void AnkiDecksActivity::refreshCounts() {
       }
     }
     labels_.emplace_back(std::string(depth[i] * 4u, ' ') + (parentLen ? name.substr(parentLen + 2) : name));
-    const anki::DueCounts c = store_->subtreeCounts(i, t);
+    const anki::DueCounts& c = counts[i];
     char buf[32];
     snprintf(buf, sizeof(buf), "%u  %u  %u", static_cast<unsigned>(c.newCards), static_cast<unsigned>(c.learning),
              static_cast<unsigned>(c.reviews));

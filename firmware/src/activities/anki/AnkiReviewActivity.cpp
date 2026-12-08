@@ -1066,7 +1066,7 @@ void AnkiReviewActivity::answer(const bool good) {
   const int rc = ak_answer(&record_.card, &preset.config, &t, rating, answeredMs, takenMs, &after.card, &rl);
   if (rc != AK_OK) {
     LOG_ERR("ANKI", "answer failed: %d", rc);
-    return fail(rc == AK_ERR_MISSING_MEMORY_STATE ? "Card has no FSRS memory state; export again" : "Scheduler error");
+    return fail(rc == AK_ERR_MISSING_MEMORY_STATE ? "Card has no FSRS memory state; sync again" : "Scheduler error");
   }
   const int8_t q = record_.card.queue;
   UndoEntry u;  // seq and addedToPractice are set when the answer is written

@@ -13,7 +13,8 @@
 //                                (written by the add-on with the export, then by the reader)
 //   /anki/decks/<deck id>/cards.bin   CardRecord (96 bytes) per card of the deck
 //   /anki/decks/<deck id>/text.bin    question/answer XHTML, addressed by textOffset
-//   /anki/decks/<deck id>/<image>     the deck's card images (.png and .pxc)
+//   /anki/decks/<deck id>/<2 hex>/<hash>.png and .pxc
+//                                the deck's card images (<2 hex>: the first two characters of the image's name)
 //   /anki/reviews.log            answers, flag changes and deletions since the last sync (append only)
 // A card's index counts through the decks in export order (Deck::first + its place in the deck).
 // Scheduling itself is done by ankicore (Anki's own Rust code).
@@ -166,7 +167,7 @@ class Store {
   // The answer below Anki's divider, without the question (empty when the
   // template has no divider).
   bool readAnswerOnly(const CardRecord& rec, std::string& out) const;
-  // The folder of the card's images ("/anki/decks/<deck id>/"); empty for a card of no deck.
+  // The folder the card's <img src> paths are relative to (/anki/decks/<deck id>/); empty for a card of no deck.
   std::string imageDir(uint32_t index) const;
 
   // Stands for every deck in subtree() and subtreeMistakes(); practice only.
@@ -184,9 +185,10 @@ class Store {
   int unmergedLines(size_t deckIndex) const;
   // Deletes the deck and its subdecks from the reader: logs an X line, then hides them.
   bool deleteDeck(size_t deckIndex);
-  // Counts Anki's deck list shows for the deck (its subdecks included), with
-  // every daily limit applied as rslib/src/decks/tree.rs does.
-  DueCounts subtreeCounts(size_t deckIndex, const AkTiming& t) const;
+  // Counts Anki's deck list shows, per deck of the export (its subdecks included;
+  // zero for a hidden deck), with every daily limit applied as rslib/src/decks/tree.rs
+  // does. One pass: each deck's cards.bin is read once.
+  std::vector<DueCounts> deckCounts(const AkTiming& t) const;
   // The deck's own limits left today (rslib/src/decks/limits.rs new_for_normal_deck_v3).
   Remaining remaining(size_t deckIndex, const AkTiming& t) const;
   // Limits for studying `deckIndex`: per deck of its subtree, each capped by its
@@ -287,16 +289,16 @@ class Store {
   bool unburyExported(size_t deckIndex, const AkTiming& t) const { return t.days_elapsed > decks_[deckIndex].day; }
   static void restoreBuried(AkCard& c);
   void rollDay(const AkTiming& t);
-  void loadState();
+  // Today's data from state.json. False only when memory ran out reading a file that
+  // is there: going on would let the next saveState() replace it with an empty day.
+  bool loadState();
   bool saveState() const;
   // Reads reviews.log: the highest seq and the X lines (decks deleted on the reader).
   uint32_t readLogs();
   void hideSubtree(size_t deckIndex);
   void hideEmptyParents();
-  // Limits per deck of `tree` (the subtree of `deckIndex`); `capByParent`: each
-  // capped by its parent's.
-  std::vector<Remaining> limitTree(size_t deckIndex, const std::vector<size_t>& tree, const AkTiming& t,
-                                   bool capByParent) const;
+  // remaining(), capped by every deck above it when `allParents`.
+  Remaining cappedByParents(size_t deckIndex, const AkTiming& t, bool allParents) const;
   // Appends "<kind>,<export id>,<seq><fields>" to reviews.log (`fields` ends with
   // "\n"). A seq above seq_ becomes seq_.
   bool appendLine(char kind, uint32_t seq, const char* fields, ...) __attribute__((format(printf, 4, 5)));
