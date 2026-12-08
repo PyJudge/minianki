@@ -12,6 +12,9 @@ import os
 import re
 import secrets
 import struct
+import time
+from datetime import datetime, timedelta
+from datetime import time as dtime
 
 from .akffi import AkCard, AkConfig, AkDayCutoff
 
@@ -47,6 +50,10 @@ MENU_NAME = "miniAnki"
 SD_DIR = "anki"
 DECKS_DIR = "decks"  # under SD_DIR: one folder per deck with cards, named by the deck id
 LAUNCHER = "Anki.x3anki"
+WIFI_MANIFEST = "wifi-manifest.json"  # beside the SD files of a Wi-Fi copy (wifi.py): the files sent, with their hashes
+# Under SD_DIR: the reader's firmware version, written by the reader when its Anki screen
+# opens (also when it cannot read the decks there): kept through every export.
+FIRMWARE_FILE = "firmware.txt"
 
 
 class Cancelled(Exception):
@@ -267,6 +274,25 @@ def same_schedule(a: AkCard, b: AkCard) -> bool:
     return True
 
 
+def rollover_hour(col) -> int:
+    roll = col.get_config("rollover", None)
+    return 4 if roll is None else roll  # as cutoff_json
+
+
+def local_day(t: float, rollover: int):
+    """The date of Anki's day that holds the time `t`: a day starts at the rollover hour
+    of this computer's local time. By the calendar, not by 86,400 seconds: the day the
+    clocks change is 23 or 25 hours long."""
+    return (datetime.fromtimestamp(t) - timedelta(hours=rollover)).date()
+
+
+def day_start_secs(col, now: float | None = None) -> int:
+    """When Anki's day of `now` (default: this moment) began."""
+    rollover = rollover_hour(col)
+    day = local_day(time.time() if now is None else now, rollover)
+    return int(datetime.combine(day, dtime(rollover)).timestamp())
+
+
 def last_review_secs(col, cid: int) -> int | None:
     # rslib storage/revlog/time_of_last_review.sql
     v = col.db.scalar(
@@ -280,19 +306,40 @@ def last_review_secs(col, cid: int) -> int | None:
 def reader_card(col, card) -> tuple[AkCard, bool]:
     """The card as the reader gets it: Anki's card, with the FSRS memory state computed
     when it is missing and the last review time taken from the history when the card has
-    none (the reader needs both to schedule). Also whether the memory state was computed."""
+    none (the reader needs both to schedule). Also whether the memory state was computed.
+
+    The memory state is the one Anki itself would answer the card with (rslib scheduler/
+    answering/mod.rs card_state_updater): from the review history, else from the card's
+    interval and ease, else none (no history and no interval: FSRS starts it as new,
+    and so does the reader)."""
     from anki.cards import FSRSMemoryState
 
     computed = False
     if card.type != 0:
         if card.memory_state is None and col.get_config("fsrs", False):
             ms = col.compute_memory_state(card.id)
-            if ms.stability is not None:
+            if ms.stability is None and card.ivl > 0:
+                ms = _inferred_memory_state(col, card.id)  # no history: from the interval and ease
+            if ms is not None and ms.stability is not None:
                 card.memory_state = FSRSMemoryState(stability=ms.stability, difficulty=ms.difficulty)
                 computed = True
         if card.last_review_time is None:
             card.last_review_time = last_review_secs(col, card.id)
     return akcard_from_card(card), computed
+
+
+def _inferred_memory_state(col, cid: int):
+    """The memory state in the card's current scheduling state, as Anki works it out
+    before an answer (for a card without review history: fsrs memory_state_from_sm2 of
+    its interval, ease and the deck options' historical retention). None when it has none."""
+    try:
+        now = col._backend.get_scheduling_states(cid).current.normal
+    except Exception:  # noqa: BLE001 — a card Anki cannot schedule: exported without the state
+        return None
+    kind = now.WhichOneof("kind")
+    state = now.review if kind == "review" else now.relearning.review if kind == "relearning" else \
+        now.learning if kind == "learning" else None
+    return state.memory_state if state is not None and state.HasField("memory_state") else None
 
 
 def akcard_bytes(a: AkCard) -> bytes:

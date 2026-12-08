@@ -222,7 +222,10 @@ def _notetype_source(col, mid: int) -> bytes:
 # Anki's special fields whose text is not the note's or the template's (rslib notetype/mod.rs
 # SPECIAL_FIELDS): what they show counts as a card's source when a template uses them.
 def _shows(src: bytes, field: bytes) -> bool:
-    return field + b"}}" in src  # "{{Tags}}", "{{#Tags}}", "{{text:Tags}}"
+    """A template uses the field: {{Tags}}, {{#Tags}}, {{^Tags}}, {{/Tags}}, {{text:Tags}},
+    with the spaces Anki allows ({{ Tags }}, {{ # Tags }}: rslib template.rs classify_handle
+    trims them), or between the other delimiters (<% Tags %>)."""
+    return re.search(rb"(?:\{\{|<%|[#^/:])\s*" + field + rb"\s*(?:\}\}|%>)", src) is not None
 
 
 def card_sources(col, did: int) -> dict[int, str]:
@@ -288,7 +291,8 @@ def compare(col, sd_root: str, state_dir: str, roots: list[int], excluded: list[
     """Compares the reader as it is now (its export.json and state.json, and this
     computer's record of its cards: readerstate) with Anki as it is now. Anything
     different is a reason to export; the decks whose cards or sources differ are
-    the ones made again. When in doubt, it differs."""
+    the ones made again. When in doubt, it differs. Nothing is changed but this
+    computer's record of a flag's colour (see below)."""
     try:
         export = readerstate.reader_export(sd_root)
     except ValueError:
@@ -353,6 +357,7 @@ def compare(col, sd_root: str, state_dir: str, roots: list[int], excluded: list[
     view = readerstate.View(st, today)
     media_dir = col.media.dir()
     changed = flagged = gone = added = edited = images = 0
+    recoloured = False
     with_cards = [d for d in tree if d not in above]
     for did in with_cards:
         rec = st["decks"].get(str(did))
@@ -378,6 +383,12 @@ def compare(col, sd_root: str, state_dir: str, roots: list[int], excluded: list[
                 flagged += only_flag
                 changed += not only_flag
                 diff += 1
+            elif c["flag"] != card.user_flag():
+                # Another colour of a flag that is on: nothing to send (the reader shows on or
+                # off), but this sync has seen it. The state takes the colour, so that a flag
+                # change made on the reader after this is not taken for a change on both sides.
+                c["flag"] = card.user_flag()
+                recoloured = True
             if c.get("src") != src:
                 edited += 1
                 diff += 1
@@ -389,6 +400,11 @@ def compare(col, sd_root: str, state_dir: str, roots: list[int], excluded: list[
         if n:
             images += n
             ch.decks.add(did)
+    # A deck whose card file the reader did not bring up to its log (merger._behind_log).
+    behind = [d for d in st.get("behind", []) if d in with_cards and str(d) in st["decks"]]
+    if behind:
+        ch.decks.update(behind)
+        ch.reasons.append("the reader did not save its last change to its cards (a power cut?)")
     if added or changed:
         ch.reasons.append(f"{added + changed} cards added or changed in Anki")
     if flagged:
@@ -401,6 +417,8 @@ def compare(col, sd_root: str, state_dir: str, roots: list[int], excluded: list[
         ch.reasons.append(f"{images} images changed or added in Anki")
     if (st.get("font") or {}).get("wanted") != wanted_family(col, with_cards):
         ch.reasons.append("the card font changed")
+    if recoloured:
+        readerstate.save(state_dir, st)
     return ch
 
 
@@ -449,7 +467,8 @@ def _commit(sd_root: str) -> None:
     # a state.json without a prepared one beside it is already the new one.
     new_state = os.path.exists(_new(os.path.join(anki, "state.json")))
     for name in os.listdir(anki):
-        if name not in (fmt.DECKS_DIR, "export.json.new", "state.json.new") and (new_state or name != "state.json"):
+        if name not in (fmt.DECKS_DIR, "export.json.new", "state.json.new", fmt.FIRMWARE_FILE) and (
+                new_state or name != "state.json"):
             _remove(os.path.join(anki, name))
     font_dir = os.path.join(sd_root, ".fonts", fontgen.FAMILY)
     if os.path.isdir(_new(font_dir)):
@@ -555,7 +574,7 @@ def _reader_state_json(col, export: dict, decks: dict, old: dict | None, kept: s
     Anki's history), and from the reader's own state of today what Anki does not
     know: practice progress and buried notes of the decks that stay as they are."""
     today = col.sched.today
-    day_start_ms = (col.sched.day_cutoff - 86400) * 1000
+    day_start_ms = fmt.day_start_secs(col) * 1000
     before = (old or {}).get("today") or {}
     before = before if before.get("day") == today else {}
     old_index = {d.get("id"): i for i, d in enumerate((old or {}).get("export", {}).get("decks", []))}

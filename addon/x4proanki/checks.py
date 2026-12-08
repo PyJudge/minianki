@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import os
 import time
-from datetime import datetime, timedelta
 
 from . import fmt, readerstate
 from .merger import NewerLogError, read_log
@@ -53,25 +52,44 @@ def before_sync(col, sd_root: str, state_dir: str, firmware: str | None = None, 
     except OSError as e:
         raise StopSync(f"The reader's {fmt.SD_DIR}/state.json cannot be read ({e}).") from e
 
-    firmware = firmware if firmware is not None else state.get("fw")
+    firmware = firmware if firmware is not None else card_firmware(sd_root)
     if firmware is not None:
         problem = fmt.firmware_problem(firmware)
         if problem:
             raise StopSync(problem)
-    if not clock_ok and export and log is not None and state.get("export_id") == export.get("export_id"):
+    # The reader's day is compared with this collection's only for this collection's decks
+    # (another collection counts its days from another date: the sync asks about that instead).
+    ours = export is not None and export.get("collection") in (None, fmt.collection_id(col))
+    if not clock_ok and ours and log is not None and state.get("export_id") == export.get("export_id"):
         problem = clock_problem(col, state, log)
         if problem:
             raise ClockProblem(problem)
 
 
-def days_before(now: float, then: float, rollover: int) -> int:
-    """How many of Anki's days `then` is before `now`: a day starts at the rollover hour of
-    this computer's local time, so the dates are compared (a day of 23 or 25 hours, when
-    the clocks change, is still one day)."""
-    def day(t: float):
-        return (datetime.fromtimestamp(t) - timedelta(hours=rollover)).date()
+def card_firmware(sd_root: str) -> str | None:
+    """The firmware version a reader left on its SD card: /anki/firmware.txt (written when
+    the Anki screen opens, also when the reader cannot read the decks there), else the
+    "fw" of its state.json (a 1.1.0 reader, written once it has read the decks). None:
+    no reader has opened the card's decks."""
+    anki = os.path.join(sd_root, fmt.SD_DIR)
+    try:
+        with open(os.path.join(anki, fmt.FIRMWARE_FILE), encoding="utf-8", errors="replace") as f:
+            version = f.read().strip()
+        if version:
+            return version
+    except OSError:
+        pass
+    try:
+        fw = (readerstate.read_json(os.path.join(anki, "state.json")) or {}).get("fw")
+    except (OSError, ValueError):
+        fw = None
+    return fw if isinstance(fw, str) else None
 
-    return (day(now) - day(then)).days
+
+def days_before(now: float, then: float, rollover: int) -> int:
+    """How many of Anki's days `then` is before `now` (fmt.local_day: by local dates, so a
+    day of 23 or 25 hours, when the clocks change, is still one day)."""
+    return (fmt.local_day(now, rollover) - fmt.local_day(then, rollover)).days
 
 
 def clock_problem(col, state: dict, log) -> str | None:
@@ -83,8 +101,7 @@ def clock_problem(col, state: dict, log) -> str | None:
         return None
     last = max(e.answered_ms for e in log.answers) // 1000
     # Anki's day number of that time: today's, less the days since.
-    rollover = col.get_config("rollover", None)
-    day = col.sched.today - days_before(time.time(), last, 4 if rollover is None else rollover)
+    day = col.sched.today - days_before(time.time(), last, fmt.rollover_hour(col))
     if day == state.get("day"):
         return None
     return ("The reader's clock is not in this computer's time zone: it counted its last answer on another day "

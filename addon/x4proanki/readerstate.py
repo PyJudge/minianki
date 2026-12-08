@@ -105,7 +105,8 @@ def new_card(ak, nid: int, did: int, flag: int) -> dict:
 
 # What tells the reader's /anki folder from someone's own "anki" folder: any of these in it
 # (cards.bin: an export of 1.0.x; sending.json: a Wi-Fi send that did not finish).
-OURS = ("export.json", "export.json.new", "state.json", "reviews.log", "sending.json", "cards.bin", fmt.DECKS_DIR)
+OURS = ("export.json", "export.json.new", "state.json", "reviews.log", "sending.json", "cards.bin", fmt.DECKS_DIR,
+        fmt.FIRMWARE_FILE)
 
 
 def ours(anki: str) -> bool:
@@ -182,24 +183,80 @@ class View:
 
 # --- exports of miniAnki 1.0.x ------------------------------------------------
 
-def from_legacy(state_dir: str, sd_root: str, export_id: str, parse) -> dict | None:
+def from_legacy(col, state_dir: str, sd_root: str, export_id: str, parse) -> dict | None:
     """The state of a 1.0.x export (file layout 3 or 4), from the snapshot that version
     kept (exports/<id>.json: the cards as exported) and the merged logs it left on the
-    reader (applied in order). None when the snapshot is gone. `parse`: merger.read_log."""
+    reader (applied in order). None when the snapshot is gone. `parse`: merger.read_log.
+
+    A 1.0.0 snapshot holds only each card's schedule: its note, deck and flag are taken
+    from the reader's /anki/cards.bin (the note id, the flag bit and its place among the
+    decks of export.json), and for a card that file does not have (or without the file)
+    from the collection. The flag in cards.bin is the reader's flag now: for a card whose
+    flag the log not merged yet changes, the state gets the flag from before the log's
+    first change (the reader toggles a flag). An "on" flag has Anki's colour, else red."""
     try:
         snap = read_json(os.path.join(state_dir, "exports", export_id + ".json"))
     except ValueError:
         snap = None
     if not snap or "cards" not in snap or "export" not in snap:
         return None
-    st = {"export": snap["export"], "legacy": True, "decks": {}, "today": {},
-          "cards": {cid: {"rec": c["rec"], "nid": c.get("nid", 0), "did": c.get("did", 0),
-                          "flag": 1 if c.get("flag") else 0}
-                    for cid, c in snap["cards"].items() if "rec" in c}}
+    export = snap["export"]
+    for d in export.get("decks", []):  # layout 3 names its decks; later ones give their ids
+        if "id" not in d:
+            d["id"] = col.decks.id_for_name(d.get("name", "")) or 0
+    on_reader = _legacy_reader_cards(sd_root, export)
+    first_change: dict[int, bool] = {}
+    try:
+        with open(os.path.join(sd_root, fmt.SD_DIR, "reviews.log"), encoding="utf-8", errors="replace") as f:
+            for fe in parse(f.read(), export_id).flags:
+                first_change.setdefault(fe.cid, fe.marked)
+    except FileNotFoundError:
+        pass
+    in_anki = {}
+    ids = [int(c) for c in snap["cards"]]
+    for i in range(0, len(ids), 500):
+        for cid, nid, did, flags in col.db.all(
+                "select id, nid, case when odid then odid else did end, flags from cards where id in "
+                f"({','.join(map(str, ids[i:i + 500]))})"):
+            in_anki[cid] = (nid, did, flags & 7)
+    cards = {}
+    for cid, c in snap["cards"].items():
+        if "rec" not in c:
+            continue
+        nid, did, colour = in_anki.get(int(cid), (0, 0, 0))
+        on = bool(c["flag"]) if "flag" in c else bool(colour)  # a 1.0.1 snapshot has the exported flag
+        colour = int(c.get("flag") or 0) & 7 or colour
+        if int(cid) in on_reader:
+            nid, did, on = on_reader[int(cid)]
+        if int(cid) in first_change:
+            on = not first_change[int(cid)]
+        cards[cid] = {"rec": c["rec"], "nid": c.get("nid") or nid, "did": c.get("did") or did,
+                      "flag": (colour or 1) if on else 0}
+    st = {"export": export, "legacy": True, "decks": {}, "today": {}, "cards": cards}
     for path in legacy_logs(sd_root, f"reviews.merged-{export_id}-"):
         with open(path, encoding="utf-8", errors="replace") as f:
             apply_log(st, parse(f.read(), export_id), {})
     return st
+
+
+def _legacy_reader_cards(sd_root: str, export: dict) -> dict[int, tuple[int, int, bool]]:
+    """Card id -> (note id, deck id, flag on) from a 1.0.x reader's one cards.bin: the
+    decks are ranges of it (export.json "first" and "count")."""
+    try:
+        with open(os.path.join(sd_root, fmt.SD_DIR, "cards.bin"), "rb") as f:
+            raw = f.read()
+    except OSError:
+        return {}
+    out = {}
+    for d in export.get("decks", []):
+        first, count = d.get("first", 0), d.get("count", 0)
+        for i in range(first, first + count):
+            r = raw[i * fmt.RECORD_SIZE:(i + 1) * fmt.RECORD_SIZE]
+            if len(r) < fmt.RECORD_SIZE:
+                break
+            nid, _deck, flags = fmt.RECORD_TAIL.unpack(r[-fmt.RECORD_TAIL.size:])[:3]
+            out[fmt.akcard_from_bytes(r).id] = (nid, d.get("id") or 0, bool(flags & fmt.FLAG_MARKED))
+    return out
 
 
 def legacy_logs(sd_root: str, prefix: str = "reviews.") -> list[str]:

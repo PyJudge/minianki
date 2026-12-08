@@ -22,18 +22,22 @@ from x4proanki.exporter import export_decks  # noqa: E402
 from x4proanki.merger import merge_log  # noqa: E402
 
 
-def reader_cards(sd: str, decks_of: dict | None = None) -> dict:
+def reader_cards(sd: str, decks_of: dict | None = None, places: dict | None = None) -> dict:
     """The cards on the reader, by card id (every deck folder's cards.bin). `decks_of`
-    is filled with card id -> deck id."""
+    is filled with card id -> deck id, `places` with card id -> (file, offset, note id)."""
     out = {}
     decks = os.path.join(sd, "anki", "decks")
     for did in sorted(os.listdir(decks)) if os.path.isdir(decks) else []:
-        raw = open(os.path.join(decks, did, "cards.bin"), "rb").read()
+        path = os.path.join(decks, did, "cards.bin")
+        raw = open(path, "rb").read()
         for i in range(len(raw) // fmt.RECORD_SIZE):
-            a = fmt.akcard_from_bytes(raw[i * fmt.RECORD_SIZE:(i + 1) * fmt.RECORD_SIZE])
+            r = raw[i * fmt.RECORD_SIZE:(i + 1) * fmt.RECORD_SIZE]
+            a = fmt.akcard_from_bytes(r)
             out[a.id] = a
             if decks_of is not None:
                 decks_of[a.id] = int(did)
+            if places is not None:
+                places[a.id] = (path, i * fmt.RECORD_SIZE, fmt.RECORD_TAIL.unpack(r[-fmt.RECORD_TAIL.size:])[0])
     return out
 
 
@@ -41,8 +45,9 @@ FIRMWARE = "2.1.0-minianki" + (Path(__file__).resolve().parents[1] / "VERSION").
 
 
 class Reader:
-    """Answers cards like the firmware: writes reviews.log, and state.json with today's
-    counts (the deck and its parents, as AnkiStore.cpp noteAnswer) and buried notes."""
+    """Answers cards like the firmware: writes reviews.log, cards.bin (the answered cards'
+    records, flags, deleted notes) and state.json with today's counts (the deck and its
+    parents, as AnkiStore.cpp noteAnswer) and buried notes."""
 
     def __init__(self, sd: str, export_id: str | None = None):
         self.sd = sd
@@ -51,7 +56,10 @@ class Reader:
         self.lib = akffi.load_lib()
         self.cutoff = fmt.akcutoff(self.export)
         self.deck_of: dict = {}
-        self.cards = reader_cards(sd, self.deck_of)
+        self.places: dict = {}
+        self.cards = reader_cards(sd, self.deck_of, self.places)
+        self.answered: set[int] = set()
+        self.save_cards = True  # False: the power went after the log was written, before cards.bin
         self.lines: list[str] = []
         self.counted: list[tuple[int, int, int]] = []  # (deck index, queue answered from, day)
         self.seq = 0
@@ -74,6 +82,7 @@ class Reader:
         self.lines.append(line[:line.rindex(",")] + ",1\n" if leech else line)
         self.counted.append((di, fmt.restored_queue(self.cards[cid]), t.days_elapsed))
         self.cards[cid] = out
+        self.answered.add(cid)
         self.last_ms = at_ms
 
     def undo_last(self) -> None:
@@ -85,6 +94,8 @@ class Reader:
         """`bury`: (note id, kinds: 1 new, 2 review, 4 interday) the answers buried."""
         with open(os.path.join(self.sd, "anki", "reviews.log"), "a" if append else "w") as f:
             f.write("".join(self.lines) + extra)
+        if self.save_cards:
+            self._write_cards("".join(self.lines) + extra)
         if append:
             self.lines = []
         path = os.path.join(self.sd, "anki", "state.json")
@@ -108,6 +119,45 @@ class Reader:
             state["buried"] = sorted(set(state.get("buried", [])) | {nid * 8 + kinds for nid, kinds in bury})
         state.update(seq=self.seq, fw=FIRMWARE)
         json.dump(state, open(path, "w"))
+
+
+def _set_flags(path: str, offset: int, on: int = 0, off: int = 0) -> None:
+    at = offset + fmt.RECORD_SIZE - fmt.RECORD_TAIL.size
+    with open(path, "r+b") as f:
+        f.seek(at)
+        tail = list(fmt.RECORD_TAIL.unpack(f.read(fmt.RECORD_TAIL.size)))
+        tail[2] = (tail[2] | on) & ~off
+        f.seek(at)
+        f.write(fmt.RECORD_TAIL.pack(*tail))
+
+
+def _reader_write_cards(self, text: str) -> None:
+    """cards.bin as the firmware leaves it after these log lines: each answered card's
+    state in its record, flags set and cleared, the cards of deleted notes hidden (and
+    shown again when the deletion is undone)."""
+    for cid in self.answered:
+        path, offset, _nid = self.places[cid]
+        with open(path, "r+b") as f:
+            f.seek(offset)
+            f.write(bytes(self.cards[cid]))
+    self.answered = set()
+    deleted: dict[str, int] = {}  # seq -> note
+    for p in (ln.split(",") for ln in text.splitlines()):
+        try:
+            if p[0] == "F" and int(p[3]) in self.places:
+                path, offset, _nid = self.places[int(p[3])]
+                _set_flags(path, offset, **({"on": fmt.FLAG_MARKED} if p[4] == "1" else {"off": fmt.FLAG_MARKED}))
+            elif p[0] == "D" or (p[0] == "U" and p[2] in deleted):
+                nid = int(p[3]) if p[0] == "D" else deleted[p[2]]
+                deleted[p[2]] = nid
+                for path, offset, note in self.places.values():
+                    if note == nid:
+                        _set_flags(path, offset, **({"on": fmt.FLAG_DELETED} if p[0] == "D" else {"off": fmt.FLAG_DELETED}))
+        except (ValueError, IndexError):
+            pass  # a line a test damaged on purpose
+
+
+Reader._write_cards = _reader_write_cards
 
 
 def log_line(export_id: str, seq: int, rating: int, at_ms: int, taken: int, c, rl) -> str:

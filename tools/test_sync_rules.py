@@ -20,7 +20,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -29,7 +31,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_merge import FIRMWARE, Reader, log_line  # noqa: E402
 from test_resend import Setup  # noqa: E402
-from x4proanki import backup, checks, exporter, fmt, readerdecks, readerstate  # noqa: E402
+import testclock  # noqa: E402
+from x4proanki import akffi, backup, checks, exporter, fmt, readerdecks, readerstate  # noqa: E402
 from x4proanki.exporter import compare, export_decks, restore_interrupted  # noqa: E402
 from x4proanki.merger import merge_log, missing_reviews  # noqa: E402
 
@@ -62,6 +65,104 @@ def two_decks() -> tuple[Setup, int, int, list[int], list[int]]:
     s.did = s.col.decks.id("P")
     s.export()
     return s, a, b, sorted(s.col.find_cards('"deck:P::A"')), sorted(s.col.find_cards('"deck:P::B"'))
+
+
+def made_by_1_0_0(work: str) -> dict | None:
+    """An SD folder and the computer's files as miniAnki 1.0.0 left them: decks T (4 notes,
+    the last one's card flagged) and T::S (2 notes), exported by the 1.0.0 add-on's own
+    code (git archive of its commit). None when that commit is not in this repository."""
+    root = Path(__file__).resolve().parents[1]
+    old = os.path.join(work, "addon-1.0.0")
+    os.makedirs(old)
+    archive = subprocess.run(["git", "archive", "8a8eb73", "addon"], cwd=root, capture_output=True)
+    if archive.returncode or subprocess.run(["tar", "-x", "-C", old], input=archive.stdout).returncode:
+        return None
+    script = '''
+import json, os, sys, time
+sys.path.insert(0, os.path.join(sys.argv[1], "addon"))
+from anki.collection import Collection
+from x4proanki.exporter import export_decks
+work = sys.argv[2]
+col = Collection(os.path.join(work, "c.anki2"))
+col.set_config("rollover", int(sys.argv[3]))
+did, sub = col.decks.id("T"), col.decks.id("T::S")
+for i in range(6):
+    n = col.new_note(col.models.by_name("Basic"))
+    n["Front"], n["Back"] = f"q{i}", f"a{i}"
+    col.add_note(n, did if i < 4 else sub)
+cids, sub_cids = sorted(col.find_cards('"deck:T" -"deck:T::S"')), sorted(col.find_cards('"deck:T::S"'))
+col.set_user_flag_for_cards(4, [cids[3]])
+time.sleep(1.1)
+sd, state = os.path.join(work, "sd"), os.path.join(work, "state")
+os.makedirs(sd)
+rep = export_decks(col, [did], sd, state)
+col.close()
+json.dump({"collection": os.path.join(work, "c.anki2"), "sd": sd, "state": state, "export_id": rep.export_id,
+           "did": did, "sub_did": sub, "cids": cids, "sub_cids": sub_cids}, open(os.path.join(work, "made.json"), "w"))
+'''
+    r = subprocess.run([sys.executable, "-c", script, old, work, str(testclock.rollover())], capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError("the 1.0.0 add-on could not export:\n" + r.stderr[-2000:])
+    return json.load(open(os.path.join(work, "made.json")))
+
+
+class Reader1_0:
+    """A 1.0.x reader: one /anki/cards.bin for all decks, rewritten in place as it answers,
+    flags and deletes; the log lines are those of 1.1.0."""
+
+    def __init__(self, sd: str):
+        self.anki = os.path.join(sd, "anki")
+        self.export = read(sd, "export.json")
+        self.raw = bytearray(open(os.path.join(self.anki, "cards.bin"), "rb").read())
+        self.at = {fmt.akcard_from_bytes(self.raw[i:i + fmt.RECORD_SIZE]).id: i
+                   for i in range(0, len(self.raw), fmt.RECORD_SIZE)}
+        self.lib, self.lines, self.seq, self.now = akffi.load_lib(), "", 0, int(time.time() * 1000)
+        self.day = 0
+
+    def _line(self, kind: str, rest: str) -> None:
+        self.seq += 1
+        self.now += 1000
+        self.lines += f"{kind},{self.export['export_id']},{self.seq},{rest}\n"
+
+    def _tail(self, cid: int, flags_set: int = 0, flags_clear: int = 0) -> None:
+        i = self.at[cid] + fmt.RECORD_SIZE - fmt.RECORD_TAIL.size
+        tail = list(fmt.RECORD_TAIL.unpack(self.raw[i:i + fmt.RECORD_TAIL.size]))
+        tail[2] = (tail[2] | flags_set) & ~flags_clear
+        self.raw[i:i + fmt.RECORD_TAIL.size] = fmt.RECORD_TAIL.pack(*tail)
+
+    def answer(self, cid: int) -> None:
+        import ctypes as C
+        deck = next(d for d in self.export["decks"] if d["first"] <= self.at[cid] // fmt.RECORD_SIZE < d["first"] + d["count"])
+        cfg, cutoff, t = fmt.akconfig(self.export["presets"][deck["preset"]]), fmt.akcutoff(self.export), akffi.AkTiming()
+        self.now += 1000
+        self.lib.h_timing(C.byref(cutoff), self.now // 1000, -time.localtime(self.now // 1000).tm_gmtoff // 60, C.byref(t))
+        card = fmt.akcard_from_bytes(bytes(self.raw[self.at[cid]:self.at[cid] + fmt.RECORD_SIZE]))
+        out, rl = akffi.AkCard(), akffi.AkRevlog()
+        assert self.lib.h_answer(C.byref(card), C.byref(cfg), C.byref(t), 3, self.now, 3000, C.byref(out), C.byref(rl)) == 0
+        self.seq += 1
+        self.lines += log_line(self.export["export_id"], self.seq, 3, self.now, 3000, out, rl)
+        self.raw[self.at[cid]:self.at[cid] + len(bytes(out))] = bytes(out)
+        self.day = t.days_elapsed
+
+    def flag(self, cid: int, on: bool) -> None:
+        self._line("F", f"{cid},{int(on)},{self.now}")
+        self._tail(cid, fmt.FLAG_MARKED if on else 0, 0 if on else fmt.FLAG_MARKED)
+
+    def delete_note(self, nid: int) -> None:
+        self._line("D", f"{nid},{self.now}")
+        for cid, i in self.at.items():
+            if fmt.RECORD_TAIL.unpack(self.raw[i + fmt.RECORD_SIZE - fmt.RECORD_TAIL.size:i + fmt.RECORD_SIZE])[0] == nid:
+                self._tail(cid, fmt.FLAG_DELETED)
+
+    def delete_deck(self, name: str) -> None:
+        self._line("X", f"{[d['name'] for d in self.export['decks']].index(name)},{self.now}")
+
+    def write(self) -> None:
+        open(os.path.join(self.anki, "cards.bin"), "wb").write(self.raw)
+        open(os.path.join(self.anki, "reviews.log"), "w").write(self.lines)
+        json.dump({"export_id": self.export["export_id"], "seq": self.seq, "day": self.day or self.export["today"],
+                   "decks": [{"new": 0, "rev": 0, "mistakes": []} for _ in self.export["decks"]]},
+                  open(os.path.join(self.anki, "state.json"), "w"))
 
 
 def main() -> int:
@@ -145,9 +246,32 @@ def main() -> int:
         check(False, "SD card folder with an older firmware's mark did not stop")
     except checks.StopSync as e:
         check("firmware" in str(e), "SD card folder: the firmware's mark in state.json is checked", e)
+    # The reader's own note of its firmware (anki/firmware.txt, written also when it cannot
+    # read the decks) comes before the mark in state.json, which a reader that could not
+    # read the decks never renews.
+    note_path = os.path.join(s.sd, "anki", fmt.FIRMWARE_FILE)
+    open(note_path, "w").write(FIRMWARE)
+    check(checks.card_firmware(s.sd) == FIRMWARE, "firmware.txt is read before state.json's mark", checks.card_firmware(s.sd))
+    checks.before_sync(s.col, s.sd, s.state)
+    check(True, "an older mark in state.json, this firmware in firmware.txt: goes on")
+    json.dump(st, open(os.path.join(s.sd, "anki", "state.json"), "w"))
+    open(note_path, "w").write("2.1.0-minianki1.0.1-abc\n")
+    try:
+        checks.before_sync(s.col, s.sd, s.state)
+        check(False, "an older firmware in firmware.txt did not stop")
+    except checks.StopSync as e:
+        check("firmware 1.0.1" in str(e), "firmware.txt with an older firmware stops the sync", e)
+    os.remove(note_path)
+    check(checks.card_firmware(s.sd) == FIRMWARE, "without firmware.txt: the mark in state.json")
     json.dump({k: v for k, v in st.items() if k != "fw"}, open(os.path.join(s.sd, "anki", "state.json"), "w"))
     checks.before_sync(s.col, s.sd, s.state)
-    check(True, "SD card folder without a mark: only the files are checked")
+    check(checks.card_firmware(s.sd) is None, "SD card folder without a mark: only the files are checked")
+    other = Setup()
+    open(os.path.join(other.sd, "anki", fmt.FIRMWARE_FILE), "w").write(FIRMWARE)
+    other.export()
+    check(sorted(os.listdir(os.path.join(other.sd, "anki"))) == ["decks", "export.json", fmt.FIRMWARE_FILE, "state.json"]
+          and checks.card_firmware(other.sd) == FIRMWARE, "an export keeps the reader's firmware.txt",
+          os.listdir(os.path.join(other.sd, "anki")))
     # The day: the reader counted its last answer on another day than Anki gives that time.
     json.dump({**st, "day": st["day"] - 1}, open(os.path.join(s.sd, "anki", "state.json"), "w"))
     for attempt in ("first", "next"):
@@ -159,6 +283,13 @@ def main() -> int:
     check(s.col.db.scalar("select count() from revlog") == 0 and os.path.exists(os.path.join(
         s.sd, "anki", "reviews.log")), "nothing merged, the log stays")
     checks.before_sync(s.col, s.sd, s.state, clock_ok=True)
+    # Another collection's decks: its days are not this collection's, so the day is not
+    # compared (the sync asks about the other collection instead).
+    ex = read(s.sd, "export.json")
+    json.dump({**ex, "collection": "another-collection"}, open(os.path.join(s.sd, "anki", "export.json"), "w"))
+    checks.before_sync(s.col, s.sd, s.state)
+    check(readerdecks.read(s.col, s.sd).other_collection, "another collection's reader: no question about its clock")
+    json.dump(ex, open(os.path.join(s.sd, "anki", "export.json"), "w"))
     check(True, "merge anyway (clock_ok): goes on")
     zero = {**st, "day": st["day"] - 1, "decks": [{"new": 0, "rev": 0, "mistakes": []}]}
     json.dump(zero, open(os.path.join(s.sd, "anki", "state.json"), "w"))
@@ -257,8 +388,7 @@ def main() -> int:
         card = s.col.get_card(cid)
         ak = fmt.akcard_from_card(card)
         recs += fmt.record_bytes(ak, card.nid, 0, 0, 0, card.mod, card.ord)
-        snap_cards[str(cid)] = {"mod": card.mod, "nid": card.nid, "did": card.did, "flag": 0,
-                                "rec": fmt.akcard_bytes(ak).hex()}
+        snap_cards[str(cid)] = {"mod": card.mod, "rec": fmt.akcard_bytes(ak).hex()}  # all a 1.0.0 snapshot holds
     new_export = read(s.sd, "export.json")
     old_export = {**{k: v for k, v in new_export.items() if k != "decks"}, "version": 4, "export_id": old_id,
                   "decks": [{"id": s.did, "name": "T", "mistakes": [], "preset": 0, "first": 0, "count": 4,
@@ -324,6 +454,52 @@ def main() -> int:
     check(not os.path.exists(os.path.join(s.state, "exports", old_id + ".json")), "the 1.0.x snapshot is dropped")
     check(missing_reviews(s.col, s.state) == (0, []) and export_decks is not None
           and exporter.export_needed(s.col, sd, s.state, rd.roots, rd.excluded) == [], "and the reader is up to date")
+
+    # 6b. The same from an export made by the 1.0.0 add-on itself (its code, from this
+    # repository's history): on the reader a note is deleted, a flag set and one cleared,
+    # a card answered, and a subdeck deleted with an answer in it. The first 1.1.0 sync
+    # merges all of it; the deleted deck takes its answer with it, as on a 1.0.0 reader.
+    for files in ("the card's files", "without cards.bin (the collection tells note, deck and flag)"):
+        old = made_by_1_0_0(tempfile.mkdtemp())
+        if old is None:
+            print("skip the 1.0.0 add-on is not in this repository's history")
+            break
+        col, sd, state = Collection(old["collection"]), old["sd"], old["state"]
+        t, sub = old["cids"], old["sub_cids"]
+        snap = json.load(open(os.path.join(state, "exports", old["export_id"] + ".json")))
+        check(sorted(next(iter(snap["cards"].values()))) == ["mod", "rec"], "the 1.0.0 snapshot holds mod and rec only")
+        reader = Reader1_0(sd)
+        reader.answer(t[1])
+        reader.delete_note(col.get_card(t[0]).nid)
+        reader.flag(t[3], False)  # flagged in Anki before the export
+        reader.flag(t[2], True)
+        reader.answer(sub[0])
+        reader.delete_deck("T::S")
+        reader.write()
+        if files.startswith("without"):
+            os.remove(os.path.join(sd, "anki", "cards.bin"))
+        restore_interrupted(sd)
+        checks.before_sync(col, sd, state)
+        rd = readerdecks.read(col, sd)
+        check(rd.roots == [old["did"]] and rd.excluded == [old["sub_did"]], f"{files}: T is on the reader, T::S deleted there", rd)
+        nid0 = col.get_card(t[0]).nid
+        rep = merge_log(col, sd, state)
+        check(rep.reviews == 1 and rep.notes_deleted == 1 and rep.flags == 2, f"{files}: the 1.0.0 reader's log is merged", rep)
+        check(not col.db.scalar("select 1 from notes where id = ?", nid0), "the note deleted on the reader is deleted in Anki")
+        check(col.get_card(t[1]).reps == 1 and col.db.scalar("select count() from revlog where cid = ?", t[1]) == 1,
+              "the answer is in Anki")
+        check(col.get_card(t[2]).user_flag() == 1 and col.get_card(t[3]).user_flag() == 0,
+              "the flag set on the reader is set, the one cleared there is cleared",
+              (col.get_card(t[2]).user_flag(), col.get_card(t[3]).user_flag()))
+        check(not col.db.scalar("select count() from revlog where cid = ?", sub[0]) and col.get_card(sub[0]).reps == 0,
+              "the answer in the deck deleted on the reader is dropped with it")
+        ch = compare(col, sd, state, rd.roots, rd.excluded)
+        export_decks(col, rd.roots, sd, state, excluded=rd.excluded, changes=ch)
+        new = read(sd, "export.json")
+        check(ch.full and [d["name"] for d in new["decks"]] == ["T"] and new["version"] == 5
+              and exporter.export_needed(col, sd, state, rd.roots, rd.excluded) == [],
+              "the reader gets T in the new layout, without T::S", [d["name"] for d in new["decks"]])
+        col.close()
 
     # 7. An export interrupted while it is swapped in.
     s = Setup()

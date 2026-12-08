@@ -227,7 +227,7 @@ def _read_reader(col, sd_root: str, state_dir: str, any_collection: bool = False
     log = read_log(text, (export or {}).get("export_id"))
     st = readerstate.load(state_dir, log.export_id)
     if st is None and log.export_id:
-        st = readerstate.from_legacy(state_dir, sd_root, log.export_id, read_log)
+        st = readerstate.from_legacy(col, state_dir, sd_root, log.export_id, read_log)
     known = (st or {}).get("export") or (export if (export or {}).get("export_id") == log.export_id else None) or {}
     if log and not any_collection and known.get("collection") and known["collection"] != fmt.collection_id(col):
         raise RuntimeError(f"Export {log.export_id} was made from another Anki profile (collection). Open that "
@@ -302,52 +302,146 @@ def missing_reviews(col, state_dir: str) -> tuple[int, list[str]]:
     return n, paths
 
 
-def _from_queue(e: LogEntry) -> int | None:
-    """The queue an answer started from, as far as its revlog fields tell (for an answer
-    whose card state before it is not known): a new card (learning, last interval 0), a
-    review, or a learning card whose last step reached past the day's end (the revlog
-    holds such an interval in days, a positive number, and a shorter one in seconds, a
-    negative number: rslib scheduler/states/interval_kind.rs)."""
+def _day_learn(kind: int, last_ivl: int, prev_ivl: int | None) -> bool:
+    """A learning or relearning card (revlog type 0 or 2) was answered from the day-learn
+    queue: the answer before it gave the card an interval in days. Anki writes that
+    interval as a positive number in that earlier row (`prev_ivl`), and decides the queue
+    by the same test (rslib scheduler/answering/learning.rs apply_learning_state). The row
+    of the answer itself shows it (`last_ivl` > 0) only when the step is still longer than
+    the rest of that day: a 12-hour step that crossed midnight reads as seconds there."""
+    return kind in (0, 2) and (last_ivl > 0 or (prev_ivl or 0) > 0)
+
+
+def _from_queue(e: LogEntry, prev_ivl: int | None = None) -> int | None:
+    """The queue an answer started from, as far as the revlog tells (for an answer whose
+    card state before it is not known): a new card (learning, last interval 0), a
+    review, or a learning card from the day-learn queue (_day_learn; `prev_ivl`: the
+    interval the card's answer before this one gave it, when known)."""
     _ivl, last_ivl, _factor, kind, _leech = e.revlog
     if kind == 0 and last_ivl == 0:
         return 0
     if kind == 1:
         return 2
-    return 3 if kind in (0, 2) and last_ivl > 0 else 1
+    return 3 if _day_learn(kind, last_ivl, prev_ivl) else 1
 
 
-def _counted_in_anki(col, cid: int, day_start_ms: int, reader_ids: set[int]) -> tuple[bool, bool]:
+def _counted_in_anki(col, cid: int, day_start_ms: int, reader_ids: set[int], known_queue: int | None = None,
+                     since_ms: int = 0) -> tuple[bool, bool]:
     """Whether Anki's history of today already holds an answer that counted the card as
     a new card, and one that counted it as a review (answers other than those being
     merged now, `reader_ids`): from the new queue (learning, last interval 0), and from
-    the review or day-learn queue (a review, or a learning step kept in days)."""
+    the review or day-learn queue. Rows from before the card was last reset by hand today
+    (Forget: revlog type 4) do not count: Anki counts the card anew after it.
+    `known_queue`, `since_ms`: the card's queue in the reader's state and when that export
+    was made; the first answer Anki has since then started from that queue (for a card
+    whose earlier answers are not in the history)."""
     new = review = False
-    for rid, kind, last_ivl in col.db.all("select id, type, lastIvl from revlog where cid = ? and id >= ?", cid,
-                                          day_start_ms):
+    prev_ivl, first_since = None, True
+    for rid, kind, ivl, last_ivl in col.db.all("select id, type, ivl, lastIvl from revlog where cid = ? order by id",
+                                               cid):
         if rid not in reader_ids:
-            new |= kind == 0 and last_ivl == 0
-            review |= kind == 1 or (kind in (0, 2) and last_ivl > 0)
+            if rid >= day_start_ms:
+                if kind == 4:
+                    new = review = False
+                elif kind == 0 and last_ivl == 0:
+                    new = True
+                elif kind == 1 or _day_learn(kind, last_ivl, prev_ivl) or (
+                        kind in (0, 2) and known_queue == 3 and first_since and rid >= since_ms):
+                    review = True
+            if rid >= since_ms:
+                first_since = False
+        prev_ivl = ivl
     return new, review
 
 
-def _buried_in_anki_only(view, known: dict, reader, anki) -> bool:
+def _buried_in_anki_only(view, known: dict, answered: bool, anki) -> bool:
     """Anki buried the card (by hand, or a sibling was answered there) and the reader's
-    side did not: a change made in Anki. `reader`: the reader's card now. Not a change:
-    the reader hides the card too (exported buried, or it answered a sibling), or an
-    earlier merge today buried it for a sibling answered on the reader ("bury" in the
-    state). Yesterday's buried cards are unburied by now (Anki does it when the day is
-    asked for: rslib scheduler/service/mod.rs sched_timing_today)."""
-    return anki.queue in (-2, -3) and not view.hidden(known, reader) and known.get("bury") != view.today
+    side did not: a change made in Anki. Not a change: the reader hides the card too
+    (exported buried, or it answered a sibling), or an earlier merge today buried it for
+    a sibling answered on the reader ("bury" in the state). A card the reader answered
+    (`answered`) was not hidden there, whatever its note's bury list says now: Anki's
+    bury is a change, and the later one of the two wins. Yesterday's buried cards are
+    unburied by now (Anki does it when the day is asked for: rslib scheduler/service/
+    mod.rs sched_timing_today)."""
+    if anki.queue not in (-2, -3):
+        return False
+    return answered or (not view.hidden(known, readerstate.record(known)) and known.get("bury") != view.today)
+
+
+_SCHEDULE = ("ctype", "queue", "due", "interval", "ease_factor", "reps", "lapses", "remaining_steps")
+
+
+def _behind_log(st: dict, lines: list[str], export_id: str, read_cards) -> list[int]:
+    """The decks whose cards.bin on the reader does not hold the last change its log holds.
+    The reader logs a change, then writes the card: a power cut in between leaves the card
+    file behind (the reader repairs it when its Anki screen next opens, AnkiStore.cpp
+    repairLastWrite; a sync that comes first finds it here). Such a deck must be made
+    again: kept as it is, its card would start from the old state next time.
+    `read_cards(deck id)`: that deck's cards.bin on the reader, or None."""
+    whole = [ln for ln in lines if ln.strip() and not ln.startswith("#")]
+    p = whole[-1].strip().split(",") if whole else []
+    if len(p) < 3 or p[1] != export_id or st.get("legacy"):
+        return []
+    cards, files = st.get("cards", {}), {}
+
+    def record(cid: int) -> tuple[int, bytes] | None:
+        c = cards.get(str(cid))
+        order = st.get("decks", {}).get(str(c["did"]), {}).get("cards", []) if c else []
+        if cid not in order:
+            return None
+        if c["did"] not in files:
+            files[c["did"]] = read_cards(c["did"]) or b""
+        r = files[c["did"]][order.index(cid) * fmt.RECORD_SIZE:(order.index(cid) + 1) * fmt.RECORD_SIZE]
+        return (c["did"], r) if len(r) == fmt.RECORD_SIZE else None
+
+    def flags(r: bytes) -> int:
+        return fmt.RECORD_TAIL.unpack(r[-fmt.RECORD_TAIL.size:])[2]
+
+    try:
+        kind = _check_line(p)
+        if kind == "A":
+            want, got = _answer(p, 0).card, record(int(p[3]))
+            ok = got is None or all(getattr(fmt.akcard_from_bytes(got[1]), f) == getattr(want, f) for f in _SCHEDULE)
+            return [] if ok else [got[0]]
+        if kind == "F":
+            got = record(int(p[3]))
+            return [got[0]] if got and bool(flags(got[1]) & fmt.FLAG_MARKED) != (p[4] == "1") else []
+        if kind == "U":  # the undo of a note deletion shows the note's cards again
+            p = next((q for q in (ln.strip().split(",") for ln in whole) if q[0] == "D" and len(q) == 5
+                      and q[1] == export_id and q[2] == p[2]), None)
+            if p is None:
+                return []
+        if kind in ("D", "U"):
+            hidden, behind = kind == "D", set()
+            for cid, c in cards.items():
+                got = record(int(cid)) if c["nid"] == int(p[3]) else None
+                if got and bool(flags(got[1]) & fmt.FLAG_DELETED) != hidden:
+                    behind.add(got[0])
+            return sorted(behind)
+    except Exception:  # noqa: BLE001 — a damaged line, a file that cannot be read: not known to be behind
+        pass
+    return []
 
 
 def merge_log(col, sd_root: str, state_dir: str, before_write=None, readd: list[str] = (),
-              keep_logs: int = readerstate.KEEP_LOGS) -> MergeReport:
+              keep_logs: int = readerstate.KEEP_LOGS, reader_cards=None) -> MergeReport:
     """Merges the reader's reviews.log (the file stays: the sync removes it from the
     reader when it ends). `before_write()` runs once just before the collection is
     first changed (the add-on makes a backup there). `readd`: kept logs whose
-    missing reviews are added again (missing_reviews)."""
+    missing reviews are added again (missing_reviews). `reader_cards(deck id)`: that
+    deck's cards.bin as the reader has it (Wi-Fi: downloaded); by default the file under
+    `sd_root`, unless that folder is a Wi-Fi copy (whose card files are not the reader's)."""
     rep = MergeReport()
     log, st, export = _read_reader(col, sd_root, state_dir)
+    if reader_cards is None and not os.path.exists(os.path.join(sd_root, fmt.WIFI_MANIFEST)):
+        def reader_cards(did: int) -> bytes | None:
+            try:
+                with open(os.path.join(sd_root, fmt.SD_DIR, fmt.DECKS_DIR, str(did), "cards.bin"), "rb") as f:
+                    return f.read()
+            except OSError:
+                return None
+    if st is not None:
+        st["behind"] = _behind_log(st, log.lines, log.export_id, reader_cards) if reader_cards else []
     if log.bad_lines:
         rep.notes.append(f"{len(log.bad_lines)} damaged lines of the log were skipped.")
     if st is None and log:
@@ -374,8 +468,9 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None, readd: list[
     # the review or day-learn queue = a review. The queue an answer started from is
     # the one the reader's previous answer left: earlier in this log, else the
     # reader's state at the last sync.
-    day_start_ms = (col.sched.day_cutoff - 86400) * 1000
+    day_start_ms = fmt.day_start_secs(col) * 1000
     reader_queue: dict[int, int] = {}
+    last_ivl: dict[int, int] = {}  # cid -> the interval its answer before gave it (among these answers)
     answered_from: dict[int, list[tuple[int | None, int, int]]] = {}  # cid -> [(queue, taken_ms, at_ms)] today
     by_card: dict[int, list[LogEntry]] = {}
     seen: set[int] = set()
@@ -383,7 +478,9 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None, readd: list[
     for e in answers:
         known = view.cards.get(str(e.cid)) if view is not None and e.based else None
         if not e.based:
-            reader_queue[e.cid] = _from_queue(e)
+            prev_ivl = last_ivl[e.cid] if e.cid in last_ivl else col.db.scalar(
+                "select ivl from revlog where cid = ? and id < ? order by id desc limit 1", e.cid, e.answered_ms)
+            reader_queue[e.cid] = _from_queue(e, prev_ivl)
         elif e.cid not in started:
             # The first answer of the reader's log starts from the reader's state at the last
             # sync, also after answers of a log added again (those are older).
@@ -398,6 +495,7 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None, readd: list[
             if e.answered_ms >= day_start_ms:
                 answered_from.setdefault(e.cid, []).append((reader_queue[e.cid], e.taken_ms, e.answered_ms))
         reader_queue[e.cid] = e.card.queue
+        last_ivl[e.cid] = e.revlog[0]
     # A flag is new when it differs from the reader's flag at the last sync.
     last_flag = {fe.cid: fe for fe in log.flags}
     if view is not None:
@@ -429,9 +527,13 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None, readd: list[
         if view is not None and known is None and not any(not e.based for e in ents):
             raise RuntimeError(f"Card {cid} is not part of export {log.export_id}.")
         anki = fmt.reader_card(col, col.get_card(cid))[0]
+        # The flag's colour counts here (Anki's change of colour is a change in Anki, which
+        # wins when the reader only changed the flag); the reader's on or off is compared in
+        # the export's comparison.
         changed_in_anki = known is None or bool(card.odid) \
             or not view.same(known, anki, card.user_flag(), card.did, burying=False) \
-            or _buried_in_anki_only(view, known, ents[-1].card if ents else readerstate.record(known), anki)
+            or known["flag"] != card.user_flag() \
+            or _buried_in_anki_only(view, known, bool(ents), anki)
         reader_mtime = max(e.answered_ms for e in ents) // 1000 if ents else None
         leeched = any(e.revlog[4] for e in ents)  # a note change in Anki: tagged whichever card wins
         if not changed_in_anki or (reader_mtime is not None and card.mod < reader_mtime):
@@ -456,7 +558,9 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None, readd: list[
         # what Anki already counted for it today (the card was studied there too, or its
         # answers came with an earlier sync) is not counted again.
         today_answers = answered_from.get(cid, [])
-        as_new, as_review = _counted_in_anki(col, cid, day_start_ms, reader_ids) if today_answers else (False, False)
+        as_new, as_review = _counted_in_anki(
+            col, cid, day_start_ms, reader_ids, fmt.restored_queue(readerstate.record(known)) if known else None,
+            int(export.get("exported_at", 0)) * 1000) if today_answers else (False, False)
         for queue, taken_ms, _at in today_answers:
             d = studied.setdefault(home, [0, 0, 0])
             if queue == 0 and not as_new:
@@ -590,15 +694,14 @@ def _write(col, plan, delete_nids, rep, studied, answered_today, view) -> None:
 
     # Buried until the next day (BurySched, queue -2). The reader buried these siblings
     # when answering (it hides them today, state.json): a change on the reader's side at
-    # that answer's time, so Anki's sync rule applies to each. Changed in Anki later: it
-    # keeps Anki's state. Otherwise buried, with the answer's time.
+    # that answer's time, so Anki's sync rule applies to each. Changed in Anki at that time
+    # or later (also unburied there by hand, which leaves the card as it was but for its
+    # time): it keeps Anki's state. Otherwise buried, with the answer's time.
     buried = 0
     for sid, at in _siblings_to_bury(col, answered_today, set(delete_nids)).items():
         card = col.get_card(sid)
         known = view.cards.get(str(sid)) if view is not None else None
-        unchanged = known is not None and not card.odid and view.same(
-            known, fmt.reader_card(col, col.get_card(sid))[0], card.user_flag(), card.did, burying=False)
-        if not unchanged and card.mod >= at:
+        if card.mod >= at:
             continue
         col.sched.bury_cards([sid], manual=False)
         col.db.execute("update cards set mod = ? where id = ?", at, sid)  # buried at the answer, as in Anki
