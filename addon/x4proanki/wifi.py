@@ -30,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import fmt, fontgen
+from . import fmt, fontgen, readerstate
 
 DEFAULT_HOST = "crosspoint.local"
 MANIFEST = "wifi-manifest.json"  # in the staging folder, beside the SD files: the files sent, with their hashes
@@ -55,6 +55,8 @@ class Device:
     def __init__(self, host: str, timeout: float = 60, retries: int = RETRIES, wait: float = 2.0,
                  ws_port: int = 81):
         self.ws_port = ws_port  # the reader's WebSocket upload (CrossPointWebServer.h wsPort)
+        self.notify = None  # notify(text): told when a request is tried again (push sets it)
+        self.cancelled = None  # cancelled() -> bool: asked before a request is tried again
         self.host = host.strip().rstrip("/")
         self.base = "http://" + self.host
         self.timeout = timeout
@@ -89,8 +91,16 @@ class Device:
             except WifiError:
                 if attempt == self.retries:
                     raise
-                time.sleep(self.wait * (attempt + 1))
+                self.again(attempt)
         raise AssertionError("unreachable")
+
+    def again(self, attempt: int) -> None:
+        """Before another try: says so, and stops when the user cancelled meanwhile."""
+        if self.cancelled is not None and self.cancelled():
+            raise fmt.Cancelled()
+        if self.notify is not None:
+            self.notify(f"The reader does not answer: trying again ({attempt + 1} of {self.retries})...")
+        time.sleep(self.wait * (attempt + 1))
 
     def _once(self, method: str, path: str, query: dict | None, body: bytes | None, ctype: str | None) -> bytes:
         url = "http://" + self._resolved() + path + ("?" + urllib.parse.urlencode(query) if query else "")
@@ -244,7 +254,7 @@ class Uploader:
                 if attempt == self.dev.retries:
                     raise WifiError(f"Sending {name} to the reader stopped ({e}). Open File Transfer on the "
                                     "reader and check that it is on the same Wi-Fi as this computer.") from e
-                time.sleep(self.dev.wait * (attempt + 1))
+                self.dev.again(attempt)
 
     def _put(self, folder: str, name: str, data: bytes, make_folder) -> None:
         path = folder.rstrip("/") + "/" + name
@@ -342,8 +352,11 @@ SENDING = ANKI + "/sending.json"
 IMAGE_TYPES = (".png", ".pxc")
 # What the reader changes itself and the add-on reads: brought here by every pull.
 READER_FILES = ("reviews.log", "state.json")
-# Manifest key (not a path): the id of the export this computer last saw whole on the reader.
+# Manifest keys that are not paths: the id of the export this computer last saw whole on
+# the reader, and the font whose files are being sent (the reader's old font is removed
+# once, before the first of them; a send taken up again goes on with the rest).
 ON_READER = "@reader"
+FONT = "@font"
 
 
 def _multipart(name: str, data: bytes) -> tuple[bytes, str]:
@@ -402,6 +415,17 @@ def _forget_export(root: str) -> None:
         os.remove(os.path.join(root, fmt.LAUNCHER))
 
 
+def resuming(root: str, export_id: str) -> bool:
+    """A send of this export from this folder stopped part-way (the reader has no
+    export.json and is told this export is on its way): the next push sends the rest."""
+    try:
+        with open(os.path.join(root, fmt.SD_DIR, "export.json"), encoding="utf-8") as f:
+            here = json.load(f).get("export_id")
+    except (OSError, ValueError):
+        return False
+    return here == export_id and _load_manifest(root).get(SENDING) == export_id
+
+
 def forget_sent(root: str, keep_images: bool = True) -> None:
     """Makes the next push send every file again (but the images, which never change
     under one name): for when the reader's files may differ from what was last
@@ -423,6 +447,7 @@ def _drop_unsent(root: str, manifest: dict) -> None:
             manifest.pop(sd, None)
     for sd in [sd for sd in manifest if sd.startswith("/") and sd not in local]:
         del manifest[sd]
+    manifest.pop(FONT, None)  # a font made after this replaces the reader's whole
 
 
 def pull(dev: Device, root: str, progress=lambda _t: None) -> None:
@@ -430,6 +455,14 @@ def pull(dev: Device, root: str, progress=lambda _t: None) -> None:
     export.json, state.json and reviews.log (and the logs miniAnki 1.0.x left there).
     The reader's cards are not read: this computer keeps their state (readerstate)."""
     progress("Listing the reader's Anki folder...")
+    dev.notify = progress  # a request tried again says so
+    try:
+        _pull(dev, root, progress)
+    finally:
+        dev.notify = None
+
+
+def _pull(dev: Device, root: str, progress) -> None:
     os.makedirs(root, exist_ok=True)
     local_dir = os.path.join(root, fmt.SD_DIR)
     remote = dev.listdir(ANKI)
@@ -438,8 +471,7 @@ def pull(dev: Device, root: str, progress=lambda _t: None) -> None:
         _save_manifest(root, {})
         return
     files = {n for n, it in remote.items() if not it.get("isDirectory")}
-    ours = ("export.json", "cards.bin", "reviews.log", "state.json", "sending.json", fmt.DECKS_DIR)
-    if remote and not any(n in remote for n in ours):
+    if remote and not any(n in remote for n in readerstate.OURS):
         raise WifiError(f"The reader's /{fmt.SD_DIR} folder was not written by this add-on. Rename or move it "
                         "first (it is never replaced).")
     manifest = _load_manifest(root)
@@ -518,7 +550,7 @@ def _keep_only(dev: Device, folder: str, names: set[str]) -> None:
             _remove_folder(dev, f"{folder}/{name}") if it.get("isDirectory") else dev.delete([f"{folder}/{name}"])
 
 
-def push(dev: Device, root: str, progress=lambda _t: None) -> int:
+def push(dev: Device, root: str, progress=lambda _t: None, cancelled=lambda: False) -> int:
     """Sends changed files to the reader and removes files the staging folder no
     longer has. Returns the number of files sent.
 
@@ -532,14 +564,16 @@ def push(dev: Device, root: str, progress=lambda _t: None) -> int:
     ends or fails): the next push sends only the rest."""
     manifest = _load_manifest(root)
     uploader = Uploader(dev)
+    dev.notify, dev.cancelled = progress, cancelled
     try:
-        return _push(dev, root, manifest, uploader, progress)
+        return _push(dev, root, manifest, uploader, progress, cancelled)
     finally:
+        dev.notify = dev.cancelled = None
         uploader.close()
         _save_manifest(root, manifest)
 
 
-def _push(dev: Device, root: str, manifest: dict, uploader: Uploader, progress) -> int:
+def _push(dev: Device, root: str, manifest: dict, uploader: Uploader, progress, cancelled) -> int:
     local = _local_files(root)
     want = {sd: _sha1(p) for sd, p in local.items()}
     changed = [sd for sd in sorted(want) if manifest.get(sd) != want[sd]]
@@ -564,6 +598,8 @@ def _push(dev: Device, root: str, manifest: dict, uploader: Uploader, progress) 
 
     def send(sd: str, n: int, total: int) -> None:
         nonlocal sent, saved
+        if cancelled():  # between files: the next push goes on from here
+            raise fmt.Cancelled()
         progress(f"Uploading changed files... {n}/{total}")
         folder, name = sd.rsplit("/", 1)
         size = os.path.getsize(local[sd])
@@ -588,16 +624,22 @@ def _push(dev: Device, root: str, manifest: dict, uploader: Uploader, progress) 
             saved = time.time()
 
     images = [sd for sd in changed if sd.endswith(IMAGE_TYPES)]
-    font_files = [sd for sd in want if sd.startswith(font_prefix)]
+    font_files = [sd for sd in sorted(want) if sd.startswith(font_prefix)]
     font_changed = any(sd in changed for sd in font_files)
+    font_id = hashlib.sha1("".join(want[sd] for sd in font_files).encode()).hexdigest()
+    # The old font goes whole before the new one comes (the set of sizes may have changed),
+    # once: a send of the same font taken up again sends only its files not sent yet.
+    clear_font = font_changed and manifest.get(FONT) != font_id
     rest = [sd for sd in changed if sd not in images and sd != EXPORT and not sd.startswith(font_prefix)]
-    total = len(changed) + (len(font_files) - sum(sd in changed for sd in font_files) if font_changed else 0)
+    total = len(changed) + (len(font_files) - sum(sd in changed for sd in font_files) if clear_font else 0)
     n = 0
     for sd in images:
         n += 1
         send(sd, n, total)
     _save_manifest(root, manifest)
     if new_export:
+        if cancelled():  # the last moment the reader still has its old export whole
+            raise fmt.Cancelled()
         with open(local[EXPORT], "rb") as f:
             export_id = json.load(f).get("export_id")
         uploader.put(ANKI, "sending.json", json.dumps({"export_id": export_id}).encode(), folder_for)
@@ -609,12 +651,14 @@ def _push(dev: Device, root: str, manifest: dict, uploader: Uploader, progress) 
             # The WebSocket upload does not replace files: those to be replaced go first,
             # twenty to a request (the reader has no export.json now).
             dev.delete([sd for sd in rest if sd in manifest])
-    if font_changed:
-        dev.delete_font(fontgen.FAMILY)  # the set of sizes may have changed
+    if clear_font:
+        dev.delete_font(fontgen.FAMILY)
         for sd in font_files:
             manifest.pop(sd, None)
+        manifest[FONT] = font_id
         _save_manifest(root, manifest)
-        for sd in font_files:
+    for sd in font_files:
+        if manifest.get(sd) != want[sd]:
             n += 1
             send(sd, n, total)
     for sd in rest:

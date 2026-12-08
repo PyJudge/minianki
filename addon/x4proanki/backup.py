@@ -35,6 +35,10 @@ def prune_collection_backups(folder: str, keep: int = KEEP_BACKUPS) -> list[str]
     return readerstate.keep_latest(folder, keep, lambda n: n.endswith(".colpkg"))
 
 
+class RestoreError(Exception):
+    """The backup cannot be put back there; nothing was changed."""
+
+
 def _folder(state_dir: str) -> str:
     return os.path.join(state_dir, "reader-backups")
 
@@ -67,8 +71,8 @@ def _whole(root: str) -> dict | None:
 def save_reader(root: str, state_dir: str, keep: int = KEEP_READER_BACKUPS) -> str | None:
     """Backs up the export under `root` (an SD card folder, or the Wi-Fi copy of what
     the reader has). One backup per export; returns its folder, or None when there
-    is no whole export to keep."""
-    export = _whole(root)
+    is no whole export to keep (or `keep` is 0: no backups are made)."""
+    export = _whole(root) if keep > 0 else None
     if export is None:
         return None
     folder = _folder(state_dir)
@@ -77,7 +81,9 @@ def save_reader(root: str, state_dir: str, keep: int = KEEP_READER_BACKUPS) -> s
     same = next((n for n in have if n.endswith("-" + export["export_id"])), None)
     if same:
         return os.path.join(folder, same)
-    previous = os.path.join(folder, have[-1]) if have else None
+    # Files are shared with the latest backup of the same reader model (another model's
+    # images have other sizes and names).
+    previous = next((b["path"] for b in reader_backups(state_dir) if b.get("device") == export.get("device")), None)
     name = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + export["export_id"]
     tmp = os.path.join(folder, name + ".tmp")
     shutil.rmtree(tmp, ignore_errors=True)
@@ -133,6 +139,18 @@ def restore(backup: str, root: str, state_dir: str) -> dict:
     with open(os.path.join(backup, fmt.SD_DIR, "export.json"), encoding="utf-8") as f:
         export = json.load(f)
     anki = os.path.join(root, fmt.SD_DIR)
+    # Before anything is removed: the folder must be the add-on's (or have no /anki yet),
+    # and what is there must not be another reader model's.
+    if readerstate.foreign(root):
+        raise RestoreError(f"{anki} is a folder that this add-on did not write. Choose the top folder of the "
+                           "reader's SD card instead.")
+    try:
+        there = (readerstate.reader_export(root) or {}).get("device")
+    except ValueError:
+        there = None
+    if there in fmt.DEVICES and there != export.get("device"):
+        raise RestoreError(f"The SD card was written for an {fmt.device_label(there)}, the backup is of an "
+                           f"{fmt.device_label(export.get('device', fmt.DEFAULT_DEVICE))}.")
     if os.path.exists(os.path.join(anki, "export.json")):
         os.remove(os.path.join(anki, "export.json"))
     for part in _PARTS:
@@ -167,7 +185,7 @@ def _state_as_restored(st: dict, anki: str) -> None:
             if flags & fmt.FLAG_DELETED:  # its note was deleted on the reader
                 cards.pop(str(cid), None)
             else:
-                cards[str(cid)] = {**cards.get(str(cid), {}),
-                                   **readerstate.new_card(fmt.akcard_from_bytes(r), nid, int(did),
-                                                          bool(flags & fmt.FLAG_MARKED))}
+                was = cards.get(str(cid), {})
+                colour = (was.get("flag") or 1) if flags & fmt.FLAG_MARKED else 0  # on: the colour it had
+                cards[str(cid)] = {**was, **readerstate.new_card(fmt.akcard_from_bytes(r), nid, int(did), colour)}
     st["today"] = readerstate.reader_today(os.path.dirname(anki), st["export"]["export_id"])

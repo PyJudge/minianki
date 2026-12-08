@@ -139,6 +139,50 @@ def main() -> int:
     sync(s, s.sd)
     check(compare(s.col, s.sd, s.state, [s.did], []).reasons == [], "and brings the reader up to date")
 
+    # 3b. A restore never replaces a folder the add-on did not write, nor another reader
+    # model's export: refused before anything is removed.
+    own = os.path.join(s.tmp, "someone", "anki")
+    os.makedirs(own)
+    open(os.path.join(own, "collection.anki2"), "w").write("mine")
+    try:
+        backup.restore(choice["path"], os.path.dirname(own), s.state)
+        check(False, "a folder with someone's own /anki took the backup")
+    except backup.RestoreError as e:
+        check("did not write" in str(e) and os.listdir(own) == ["collection.anki2"]
+              and os.listdir(os.path.dirname(own)) == ["anki"], "someone's own /anki folder: refused, left as it is", e)
+    x3 = os.path.join(s.tmp, "x3-card")
+    export_decks(s.col, [s.did], x3, os.path.join(s.tmp, "x3-state"), device="x3")
+    before = tree(x3)
+    try:
+        backup.restore(choice["path"], x3, s.state)
+        check(False, "an X3's card took an X4 Pro's backup")
+    except backup.RestoreError as e:
+        check("X3" in str(e) and "X4 Pro" in str(e) and tree(x3) == before, "another reader model's card: refused", e)
+    empty = os.path.join(s.tmp, "new-card")
+    os.makedirs(os.path.join(empty, "anki"))
+    backup.restore(choice["path"], empty, os.path.join(s.tmp, "other-state"))
+    check(loadable(empty)[0] == choice["export_id"], "an empty /anki folder takes the backup")
+
+    # 3c. Backups share files with the latest backup of the same reader model (another
+    # model's images have other names); keep_reader_backups 0 makes none.
+    def image_inode(b: str) -> int:
+        return os.stat(glob.glob(os.path.join(b, "anki", "decks", "*", "*", "*.png"))[0]).st_ino
+
+    time.sleep(1.1)
+    mine = backup.save_reader(s.sd, s.state)
+    time.sleep(1.1)
+    backup.save_reader(x3, s.state)  # the X3's, made after
+    edit(s, s.cids[2], "edited again")
+    time.sleep(1.1)
+    s.rep = export_decks(s.col, [s.did], s.sd, s.state)
+    latest = backup.save_reader(s.sd, s.state)
+    order = [b["device"] for b in backup.reader_backups(s.state)][:3]
+    check(order == ["x4pro", "x3", "x4pro"] and image_inode(latest) == image_inode(mine),
+          "the image is linked from the same model's last backup, past another model's", order)
+    none = os.path.join(s.tmp, "no-backups")
+    check(backup.save_reader(s.sd, none, keep=0) is None and not os.path.exists(none),
+          "keep_reader_backups 0: no backup is made")
+
     # 4. Restore over Wi-Fi: the send dies part-way (the reader then loads nothing rather
     # than a mix), is taken up again, and the reader ends with the backup whole.
     s = with_image()
@@ -166,6 +210,7 @@ def main() -> int:
     wifi.pull(dev, staging)
     rep = merge_log(s.col, staging, s.state)
     check(rep.reviews == 1, "restore over Wi-Fi: the reader's answer is merged first", rep)
+    check(not wifi.resuming(staging, first_id), "no send of this backup is under way")
     backup.restore(b1, staging, s.state)
     wifi.forget_sent(staging)
     FakeReader.uploads, FakeReader.die_after = [], 4
@@ -180,11 +225,18 @@ def main() -> int:
           "the image the reader already has is not sent again", FakeReader.uploads)
     FakeReader.dead = False
     wifi.pull(dev, staging)
-    FakeReader.uploads = []
+    # Restore chosen again: the staging folder already holds this backup half sent, so it is
+    # not put there anew (which would send every file again); the push sends the rest.
+    check(wifi.resuming(staging, first_id) and not wifi.resuming(staging, s.rep.export_id),
+          "the same backup, half sent: the send goes on")
+    sent_before, FakeReader.uploads = set(FakeReader.uploads) - {"/anki/sending.json"}, []
     wifi.push(dev, staging)
+    check(sent_before and not sent_before & set(FakeReader.uploads), "files sent before the reader died are not sent again",
+          sorted(sent_before & set(FakeReader.uploads)))
     want = {k: v for k, v in tree(b1).items() if k not in ("backup.json", "reader-state.json")}
     check(loadable(sd)[0] == first_id and tree(sd) == want, "taken up again: the reader has the backup whole",
           sorted(set(tree(sd)) ^ set(want)))
+    check(not wifi.resuming(staging, first_id), "sent whole: nothing is under way")
     check(not os.path.exists(os.path.join(sd, "anki", "reviews.log")), "its merged log is gone")
     wifi.pull(dev, staging)
     ch = compare(s.col, staging, s.state, [s.did], [])

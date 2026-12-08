@@ -10,8 +10,11 @@ window (aqt) around a real collection and test_wifi.py's stand-in reader:
 - one installed add-on syncs an X3 and an X4 Pro in turn (the Device setting), and stops
   before reading anything when the reader on Wi-Fi is another model than the setting;
 - before changing anything it stops on a reader whose firmware is another version, and
-  (once) on a reader whose clock counts another day; reviews the collection lost are
-  offered again; "Restore the reader from a backup" puts an earlier export back.
+  asks on a reader whose clock counts another day; reviews the collection lost are
+  offered again (add, do not add, or cancel the sync); "Restore the reader from a
+  backup" puts an earlier export back, also after its send died part-way;
+- Esc cancels converting and sending; a send that stopped is finished by the next sync;
+- an SD card folder left by a send that did not finish can be written anew.
 
     python tools/test_addon_ui.py      (Anki oracle venv)
 """
@@ -44,6 +47,8 @@ infos: list[str] = []
 warnings: list[str] = []
 asked: list[str] = []
 answers: list[bool] = []  # askUser answers in turn; True when empty
+box_answers: list[str] = []  # the button pressed in each message box in turn ("Esc": closed); the first when empty
+workers: list[threading.Thread] = []
 
 
 def check(cond, msg):
@@ -71,6 +76,7 @@ class QueryOp:
 
     def run_in_background(self):
         mw.progress.start(label=self._label)
+        fire_timers()  # Esc pressed as the step starts is seen before its work begins
 
         def work():
             op_threads.append(threading.get_ident())
@@ -81,10 +87,13 @@ class QueryOp:
                 return
             main_queue.put(lambda: (mw.progress.finish(), self._success(result)))
 
-        threading.Thread(target=work).start()
+        workers.append(threading.Thread(target=work))
+        workers[-1].start()
 
 
 class Progress:
+    cancel_at: str | None = None  # the user presses Esc while a step whose label holds this text runs
+
     def start(self, label=None, immediate=False):
         labels.append(label or "")
 
@@ -97,7 +106,63 @@ class Progress:
         pass
 
     def want_cancel(self):
-        return False
+        return bool(Progress.cancel_at) and bool(labels) and Progress.cancel_at in labels[-1]
+
+
+class Timer:
+    """aqt.qt.QTimer: `timeout` holds the functions connected to it (qconnect); the
+    test's main loop calls those of the running timers."""
+    running: list = []
+
+    def __init__(self, *_a):
+        self.timeout = []
+
+    def start(self, *_a):
+        Timer.running.append(self)
+
+    def stop(self):
+        if self in Timer.running:
+            Timer.running.remove(self)
+
+
+def fire_timers() -> None:
+    for t in list(Timer.running):
+        for fn in t.timeout:
+            fn()
+
+
+class MessageBox:
+    """aqt.qt.QMessageBox with buttons of its own: the test presses one by its text."""
+    ButtonRole = types.SimpleNamespace(AcceptRole=0, DestructiveRole=1, RejectRole=2)
+    shown: list[list[str]] = []  # the buttons of each box shown
+
+    def __init__(self, *_a):
+        self.buttons, self.escape, self.clicked, self.text = [], None, None, ""
+
+    def setWindowTitle(self, _t):
+        pass
+
+    def setText(self, text):
+        self.text = text
+
+    def addButton(self, text, role):
+        self.buttons.append(types.SimpleNamespace(text=text, role=role))
+        return self.buttons[-1]
+
+    def setEscapeButton(self, button):
+        self.escape = button
+
+    def setDefaultButton(self, _button):
+        pass
+
+    def exec(self):
+        asked.append(self.text)
+        MessageBox.shown.append([b.text for b in self.buttons])
+        choice = box_answers.pop(0) if box_answers else self.buttons[0].text
+        self.clicked = self.escape if choice == "Esc" else next(b for b in self.buttons if b.text == choice)
+
+    def clickedButton(self):
+        return self.clicked
 
 
 class Mw:
@@ -128,9 +193,8 @@ def install_fake_aqt():
               "QMessageBox", "Qt", "QTimer", "QTreeWidget", "QTreeWidgetItem", "QVBoxLayout"):
         setattr(qt, n, type(n, (), {"__init__": lambda self, *a, **k: None, "triggered": types.SimpleNamespace(
             connect=lambda fn: None)}))
-    qt.QTimer.timeout = None
-    qt.QTimer.start = qt.QTimer.stop = lambda self, *a: None
-    qt.qconnect = lambda signal, fn: None
+    qt.QTimer, qt.QMessageBox = Timer, MessageBox
+    qt.qconnect = lambda signal, fn: signal.append(fn)
     utils = types.ModuleType("aqt.utils")
     utils.askUser = lambda *a, **k: asked.append(a[0] if a else "") or (answers.pop(0) if answers else True)
     utils.showInfo = infos.append
@@ -142,14 +206,18 @@ def install_fake_aqt():
 slowest_main = 0.0  # longest main-thread callback (the window stutters while one runs)
 
 
-def run_main_loop(timeout=300):
-    """Processes main-thread callbacks until a summary or warning is shown."""
+def run_main_loop(timeout=300, quiet=False):
+    """Processes main-thread callbacks until a summary or warning is shown; `quiet`:
+    until the command has nothing left to do (it ended without a message)."""
     global slowest_main
     end = time.time() + timeout
     while time.time() < end and not infos and not warnings:
+        fire_timers()
         try:
             fn = main_queue.get(timeout=0.2)
         except queue.Empty:
+            if quiet and not any(w.is_alive() for w in workers) and main_queue.empty():
+                return
             continue
         t = time.time()
         fn()
@@ -187,6 +255,8 @@ def main() -> int:
     import x4proanki as addon
 
     mw.config.update(wifi_host=f"127.0.0.1:{srv.server_port}")
+    real_device = addon.Device  # as the add-on's, but a request the reader dropped is tried again at once
+    addon.Device = lambda host, **kw: real_device(host, **{"wait": 0.05, **kw})
     shown: list[list[int]] = []  # the decks the window lists as on the reader, each sync
     pick: list[int] = []
 
@@ -197,14 +267,26 @@ def main() -> int:
     addon._pick_decks = pick_decks
     addon._pick_target = lambda *a: "wifi"
 
-    def sync(add: list[int]) -> None:
+    def sync(add: list[int], quiet: bool = False) -> None:
         pick[:] = add
         infos.clear()
         warnings.clear()
         labels.clear()
         op_threads.clear()
         addon.on_sync()
+        run_main_loop(quiet=quiet)
+
+    def restore() -> None:
+        infos.clear()
+        warnings.clear()
+        labels.clear()
+        addon.on_restore()
         run_main_loop()
+
+    # 0. Restore before any backup was made: said at once, before the reader is looked for.
+    restore()
+    check(len(warnings) == 1 and "There is no backup" in warnings[0] and not labels and FakeReader.requests == 0,
+          f"no backup yet: said without looking for the reader {warnings} {labels}")
 
     def export() -> dict:
         return json.load(open(os.path.join(sd, "anki", "export.json")))
@@ -379,7 +461,7 @@ def main() -> int:
     before = reader_files()
     asked.clear()
     answers[:] = [False]
-    sync([])
+    sync([], quiet=True)
     check(any("time zone" in a and "Settings > System > Clock" in a and "Merge now?" in a for a in asked),
           f"time zone: asks {asked}")
     check(not warnings and reader_files() == before and col.db.scalar("select count() from revlog") == revs,
@@ -392,14 +474,40 @@ def main() -> int:
     check("today's study counts" in infos[0], f"and the reader's counts are set right: {infos[:1]}")
 
     # 12. The collection lost reviews that were merged (a backup restored): the add-on
-    # asks, and adds them again from its kept logs.
+    # asks. Closing the box (Esc) or Cancel stops the sync and changes nothing (asked again
+    # next time); "Add again" adds them from its kept logs; "Don't add" goes on without
+    # them and does not ask again.
+    logs = os.path.join(staging, "logs")
     lost = col.db.scalar("select max(id) from revlog")
     col.db.execute("delete from revlog where id = ?", lost)
+    for closed in ("Esc", "Cancel"):
+        before = reader_files()
+        asked.clear()
+        box_answers[:] = [closed]
+        sync([], quiet=True)
+        check(any("no longer in Anki" in a and "1 reviews" in a for a in asked), f"asks about the lost review: {asked}")
+        check(MessageBox.shown[-1] == ["Add again", "Don't add", "Cancel"], f"three choices: {MessageBox.shown[-1]}")
+        check(not infos and not warnings and reader_files() == before
+              and not col.db.scalar("select 1 from revlog where id = ?", lost)
+              and not any(n.endswith(".declined.log") for n in os.listdir(logs)),
+              f"{closed}: the sync stops, nothing is changed or declined {infos} {warnings}")
     asked.clear()
+    box_answers[:] = ["Add again"]
     sync([])
-    check(any("no longer in Anki" in a and "1 reviews" in a for a in asked), f"asks about the lost review: {asked}")
+    check(any("no longer in Anki" in a for a in asked), f"asked again after a cancel: {asked}")
     check(not warnings and col.db.scalar("select 1 from revlog where id = ?", lost) == 1
           and "added again from the add-on's logs: 1" in infos[0], f"the lost review is back: {warnings} {infos[:1]}")
+    col.db.execute("delete from revlog where id = ?", lost)
+    asked.clear()
+    box_answers[:] = ["Don't add"]
+    sync([])
+    check(any("no longer in Anki" in a for a in asked) and not warnings and infos
+          and not col.db.scalar("select 1 from revlog where id = ?", lost)
+          and any(n.endswith(".declined.log") for n in os.listdir(logs)),
+          f"Don't add: the sync goes on without the review {warnings} {infos[:1]}")
+    asked.clear()
+    sync([])
+    check(not asked and not warnings, f"and it is not asked about again: {asked} {warnings}")
     backups = os.path.join(tmp, "addons", "backups", "miniAnki")
     check(os.path.isdir(backups) and all(n.endswith(".colpkg") for n in os.listdir(backups)) and os.listdir(backups),
           "collection backups are in the add-on's own folder of Anki's backups")
@@ -429,6 +537,127 @@ def main() -> int:
           f"the next sync brings the restored decks up to date: {warnings} {infos[:1]}")
     sync([])
     check(not warnings and "unchanged" in infos[0], f"then nothing is left to do: {warnings} {infos[:1]}")
+
+    # 14. Putting a backup back over Wi-Fi dies part-way; Restore is chosen again with the
+    # same backup: the files that got through are not sent again.
+    FakeReader.uploads, FakeReader.die_after = [], 3
+    restore()
+    check(len(warnings) == 1 and "Putting the backup back stopped" in warnings[0]
+          and not os.path.exists(os.path.join(sd, "anki", "export.json")), f"the reader left while it was sent: {warnings}")
+    sent_first = set(FakeReader.uploads) - {"/anki/sending.json"}
+    FakeReader.dead, FakeReader.uploads = False, []
+    restore()
+    check(not warnings and infos and export()["export_id"] == picked[-1]["export_id"],
+          f"restored again: the reader has the backup {warnings} {infos[:1]}")
+    check(sent_first and not sent_first & set(FakeReader.uploads),
+          f"the files sent before are not sent again: {sorted(sent_first & set(FakeReader.uploads))}")
+
+    # 15. Restore to an SD card folder never replaces a folder the add-on did not write,
+    # nor the card of another reader model.
+    own = os.path.join(tmp, "someone")
+    os.makedirs(os.path.join(own, "anki"))
+    open(os.path.join(own, "anki", "notes.txt"), "w").write("mine")
+    addon._pick_target = lambda *a: own
+    restore()
+    check(len(warnings) == 1 and "did not write" in warnings[0] and os.listdir(os.path.join(own, "anki")) == ["notes.txt"],
+          f"someone's own /anki folder is refused: {warnings}")
+    addon._pick_target = lambda *a: sd3
+    before3 = {n: open(os.path.join(sd3, "anki", n), "rb").read() for n in ("export.json", "state.json")}
+    restore()
+    check(len(warnings) == 1 and "written for an X3, but Device is set to X4 Pro" in warnings[0]
+          and before3 == {n: open(os.path.join(sd3, "anki", n), "rb").read() for n in before3},
+          f"an X3's card is refused for an X4 Pro's backup: {warnings}")
+    addon._pick_target = lambda *a: "wifi"
+
+    # 16. Esc while the cards are converted, and while they are sent: said, the reader
+    # keeps its decks, and the next sync does the work.
+    sync([])  # bring the restored decks up to date first
+    note = col.get_card(cids[0]).note()
+    note["Back"] = "edited before a cancel"
+    col.update_note(note)
+    for step in ("Converting the cards", "Sending to the"):
+        before, eid = reader_files(), export()["export_id"]
+        Progress.cancel_at = step
+        sync([])
+        Progress.cancel_at = None
+        check(not warnings and infos and "(cancelled)" in infos[0] and "Sync again" in infos[0],
+              f"Esc at '{step}': the summary says it was cancelled {warnings} {infos[:1]}")
+        check(reader_files() == before and export()["export_id"] == eid, f"Esc at '{step}': the reader is as it was")
+        check(any("(Esc cancels)" in lab for lab in labels), "the step says Esc cancels")
+    sync([])
+    check(not warnings and "Exported again because" in infos[0] and export()["export_id"] != eid,
+          f"the next sync sends the edit: {warnings} {infos[:1]}")
+
+    # 17. The reader leaves while a new export is sent (its export.json already removed);
+    # the next sync finishes the transfer and says so.
+    note["Back"] = "edited before the reader left"
+    col.update_note(note)
+    FakeReader.uploads, FakeReader.die_after = [], 3
+    sync([])
+    check(not warnings and infos and "was not updated" in infos[0] and "it goes on from the last file sent" in infos[0]
+          and not os.path.exists(os.path.join(sd, "anki", "export.json")), f"the reader left: {warnings} {infos[:1]}")
+    check(any("trying again" in lab for lab in labels), "the progress window said the request is tried again")
+    FakeReader.dead = False
+    sync([])
+    check(not warnings and "the transfer that had stopped was finished (" in infos[0] and "unchanged" not in infos[0]
+          and os.path.exists(os.path.join(sd, "anki", "export.json")), f"finished by the next sync: {warnings} {infos[:1]}")
+    sync([])
+    check(not warnings and "unchanged, nothing new" in infos[0], f"after that nothing is left: {infos[:1]}")
+
+    # 18. keep_backups 0: no collection backup is made, and no message says one was.
+    mw.config["keep_backups"] = 0
+    made = sorted(os.listdir(backups))
+    reader = Reader(sd, export()["export_id"])
+    reader.seq = 500
+    reader.answer(cids[1], 3, int(time.time() * 1000) + 50000)
+    reader.write()
+    sync([])
+    check(not warnings and "Added 1 reviews from the X4 Pro." in infos[0] and "backup was made" not in infos[0]
+          and sorted(os.listdir(backups)) == made, f"keep_backups 0: no backup, none claimed {warnings} {infos[:1]}")
+    del mw.config["keep_backups"]
+
+    # 19. An SD card folder left by a Wi-Fi send that did not finish (deck files, no
+    # export.json). With reviews not in Anki yet it is refused, naming the Restore command;
+    # without, the decks can be written anew there. Picking its /anki folder is the same card.
+    card = os.path.join(tmp, "card")
+    shutil.copytree(sd, card)
+    reader = Reader(card, export()["export_id"])
+    reader.seq = 600
+    reader.answer(cids[2], 3, int(time.time() * 1000) + 60000)
+    reader.write()
+    os.remove(os.path.join(card, "anki", "export.json"))
+    open(os.path.join(card, "anki", "sending.json"), "w").write('{"export_id": "0123456789abcdef"}')
+    check(addon._sd_root(os.path.join(card, "anki")) == card, "the /anki folder of an unfinished send is known as the card's")
+    os.makedirs(os.path.join(tmp, "marker", "anki"))
+    open(os.path.join(tmp, "marker", "anki", "sending.json"), "w").write("{}")
+    check(addon._sd_root(os.path.join(tmp, "marker", "anki")) == os.path.join(tmp, "marker"),
+          "also with nothing but the marker of a send")
+    os.makedirs(os.path.join(own, "sub", "anki"))
+    check(addon._sd_root(os.path.join(own, "sub", "anki")) == os.path.join(own, "sub", "anki"),
+          "an empty folder named anki is not taken for a card's")
+    addon._pick_target = lambda *a: addon._sd_root(os.path.join(card, "anki"))
+    revs, before = col.db.scalar("select count() from revlog"), sorted(os.listdir(os.path.join(card, "anki")))
+    asked.clear()
+    sync([])
+    check(len(warnings) == 1 and "no anki/export.json" in warnings[0] and "1 reviews that are not in Anki" in warnings[0]
+          and "Restore the reader from a backup" in warnings[0] and not asked
+          and sorted(os.listdir(os.path.join(card, "anki"))) == before
+          and col.db.scalar("select count() from revlog") == revs, f"unfinished send with reviews: refused {warnings}")
+    os.remove(os.path.join(card, "anki", "reviews.log"))
+    asked.clear()
+    answers[:] = [False]
+    sync([], quiet=True)
+    check(any("Write them anew?" in a for a in asked) and not warnings and not infos
+          and sorted(os.listdir(os.path.join(card, "anki"))) == sorted(set(before) - {"reviews.log"}),
+          f"asked whether to write the decks anew; No changes nothing: {asked} {warnings}")
+    answers[:] = [True]
+    sync([did])
+    written = json.load(open(os.path.join(card, "anki", "export.json")))
+    check(not warnings and infos and "written to the SD card" in infos[0]
+          and [d["name"] for d in written["decks"]] == ["W renamed"]
+          and sorted(os.listdir(os.path.join(card, "anki"))) == ["decks", "export.json", "state.json"],
+          f"Yes: the decks are written anew {warnings} {infos[:1]}")
+    addon._pick_target = lambda *a: "wifi"
     srv.shutdown()
     col.close()
     print("PASS" if ok else "FAILED")

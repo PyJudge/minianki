@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_merge import FIRMWARE, Reader  # noqa: E402
-from x4proanki import wifi  # noqa: E402
+from x4proanki import fmt, wifi  # noqa: E402
 from x4proanki.exporter import PendingReviewsError, compare, export_decks, export_needed, finish_sync  # noqa: E402
 from x4proanki.merger import merge_log  # noqa: E402
 
@@ -199,7 +199,7 @@ class FakeWs(socketserver.StreamRequestHandler):
     "START:<name>:<size>:<folder>" -> "READY" -> binary frames -> "DONE"; it does not
     replace a file. Shares the stand-in reader's SD folder and its ways to fail."""
     connections = 0
-    makes_folders = True  # as the 1.1.0 firmware; False: the folder must exist
+    makes_folders = True  # as the 1.1.0 firmware (never one with a protected name); False: the folder must exist
 
     def _frame(self):
         head = self.rfile.read(2)
@@ -237,7 +237,7 @@ class FakeWs(socketserver.StreamRequestHandler):
             if op == 0x1:
                 _start, name, size, folder = data.decode().split(":", 3)
                 d = os.path.join(FakeReader.sd, folder.lstrip("/"))
-                if FakeWs.makes_folders:
+                if FakeWs.makes_folders and not any(part.startswith(".") for part in folder.split("/")):
                     os.makedirs(d, exist_ok=True)
                 path = os.path.join(d, name)
                 if os.path.exists(path):
@@ -469,6 +469,7 @@ def main() -> int:
     merge_log(col, staging, state)
     ch = compare(col, staging, state, roots, [])
     exp = export_decks(col, roots, staging, state, changes=ch)
+    fonts_sent: set[str] = set()
     for die_after in (3, 2):  # dies in the font, then again further on
         FakeReader.uploads, FakeReader.die_after = [], die_after
         try:
@@ -476,6 +477,9 @@ def main() -> int:
             check(False, "a dead reader reported no error")
         except wifi.WifiError:
             pass
+        now_sent = {u for u in FakeReader.uploads if u.startswith("/.fonts/")}
+        check(not fonts_sent & now_sent, f"font files sent before are not sent again: {sorted(fonts_sent & now_sent)}")
+        fonts_sent |= now_sent
         eid, _font, _decks = loadable(sd)
         check(eid is None, f"died while replacing: no export.json on the reader ({eid})")
         check(os.path.exists(os.path.join(sd, "anki", "sending.json")), "the reader says which export is on its way")
@@ -487,6 +491,8 @@ def main() -> int:
     sent = wifi.push(dev, staging)
     check(FakeReader.uploads[-1] == "/anki/export.json" and 0 < sent < 9 + 6,
           f"only the rest is sent, export.json last: {FakeReader.uploads}")
+    check(fonts_sent and not fonts_sent & set(FakeReader.uploads),
+          f"the font files sent before the reader died are not among them: {sorted(fonts_sent & set(FakeReader.uploads))}")
     check(loadable(sd)[0] == exp.export_id and tree(sd, ".fonts") == tree(staging, ".fonts")
           and tree(sd, "anki") == tree(staging, "anki"), "the reader has the whole new export after all")
     check(export_needed(col, staging, state, roots, []) == [], f"and it is up to date: {export_needed(col, staging, state, roots, [])}")
@@ -506,6 +512,50 @@ def main() -> int:
     except wifi.WifiError:
         check(time.time() - t < 5, "the tries are bounded")
     FakeReader.dead = False
+
+    # 7a. While a request is tried again the progress line says so. Cancel is honoured
+    # between files and before another try; what was sent stays sent, and the next push
+    # sends the rest. A cancelled conversion leaves the export that was there.
+    note = col.get_card(vcids[2]).note()
+    note["Back"] = "edited for the cancel"
+    col.update_note(note)
+    n = col.new_note(m)
+    n["Front"], n["Back"] = "w more", "x"
+    col.add_note(n, did)
+    wifi.pull(dev, staging)
+    merge_log(col, staging, state)
+    ch = compare(col, staging, state, roots, [])
+    before = tree(staging)
+    try:
+        export_decks(col, roots, staging, state, changes=ch, cancelled=lambda: True)
+        check(False, "a cancelled conversion went on")
+    except fmt.Cancelled:
+        check(tree(staging) == before, f"cancelled while converting: the export there stays, nothing half-made "
+              f"{sorted(set(tree(staging)) ^ set(before))}")
+    exp = export_decks(col, roots, staging, state, changes=ch)
+    FakeReader.uploads, said = [], []
+    try:
+        wifi.push(dev, staging, progress=said.append, cancelled=lambda: len(FakeReader.uploads) >= 2)
+        check(False, "a cancelled send went on")
+    except fmt.Cancelled:
+        check(len(FakeReader.uploads) == 2, f"cancelled between files: {FakeReader.uploads}")
+    FakeReader.dead, asked = True, []
+    t = time.time()
+    try:  # the reader is gone: the first file's request fails, and cancel stops the tries
+        wifi.push(dev, staging, progress=said.append, cancelled=lambda: asked.append(1) or len(asked) > 1)
+        check(False, "a cancelled send to a vanished reader went on")
+    except fmt.Cancelled:
+        check(time.time() - t < 2, "cancelled while the reader does not answer: no more tries")
+    FakeReader.dead = False
+    FakeReader.drop_once = {"text.bin"}
+    first, FakeReader.uploads = set(FakeReader.uploads) - {"/anki/sending.json"}, []
+    wifi.pull(dev, staging)
+    sent = wifi.push(dev, staging, progress=said.append)
+    check(any("trying again (1 of 3)" in t for t in said), f"a request tried again is said: {said[-6:]}")
+    check(sent and first and not first & set(FakeReader.uploads) and loadable(sd)[0] == exp.export_id
+          and tree(sd, "anki") == tree(staging, "anki"), f"the next push sends the rest: {FakeReader.uploads}")
+    check(not any("/." in u and not u.startswith("/.fonts/") for u in FakeReader.uploads),
+          "no file goes to a hidden folder by WebSocket (the reader would not make one)")
 
     # 7b. A reader whose WebSocket port does not answer: every file goes by HTTP upload.
     # And one that does not make folders by itself: the add-on makes them (HTTP mkdir).

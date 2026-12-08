@@ -23,14 +23,14 @@ if mw is not None:
     import time
 
     from aqt.operations import QueryOp
-    from aqt.qt import (QAction, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, Qt,
-                        QTimer, QTreeWidget, QTreeWidgetItem, QVBoxLayout, qconnect)
+    from aqt.qt import (QAction, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel,
+                        QMessageBox, Qt, QTimer, QTreeWidget, QTreeWidgetItem, QVBoxLayout, qconnect)
     from aqt.utils import askUser, showInfo, showWarning
 
     from . import backup, checks, fmt, readerdecks, readerstate
     from .exporter import Changes, ExportError, compare, export_decks, finish_sync, restore_interrupted
     from .merger import MergeWriteError, merge_log, missing_reviews, pending_count
-    from .wifi import DEFAULT_HOST, Device, WifiError, forget_sent, pull, push
+    from .wifi import DEFAULT_HOST, Device, WifiError, forget_sent, pull, push, resuming
 
     ADDON = __name__.split(".")[0]
 
@@ -66,9 +66,8 @@ if mw is not None:
 
     def _sd_root(path: str) -> str:
         """The SD card's top folder, also when the user picked its /anki folder."""
-        if os.path.basename(os.path.normpath(path)).lower() == fmt.SD_DIR and (
-                os.path.exists(os.path.join(path, "export.json")) or os.path.exists(os.path.join(path, "cards.bin"))):
-            return os.path.dirname(os.path.normpath(path))
+        if os.path.basename(os.path.normpath(path)).lower() == fmt.SD_DIR and readerstate.ours(path):
+            return os.path.dirname(os.path.normpath(path))  # also a send that did not finish
         return path
 
     def _pick_sd_root() -> str | None:
@@ -183,6 +182,7 @@ if mw is not None:
     # Steps done in the running command, shown above the current one ("✓ ...").
     _done: list[str] = []
     _extra: list[str] = []  # lines for the summary of an export
+    _backed_up: list[str] = []  # the collection backup made by the running command, if any
 
     def _did(text: str) -> None:
         _done.append(f"✓ {text}")
@@ -190,11 +190,19 @@ if mw is not None:
     def _step(label: str, work, then, failed) -> None:
         """Runs work(progress) off the main thread under a progress window showing
         the steps done, then `label`; then(result) or failed(error) runs on the main
-        thread. progress(text) adds text under `label`."""
+        thread. progress(text) adds text under `label`; progress.cancelled() says
+        whether the user pressed Esc (a step that can stop between files or decks
+        asks it and raises fmt.Cancelled)."""
         head = "\n".join(_done + [label])
+        cancel = threading.Event()
+        watch = QTimer(mw)  # the progress window's Esc is read on the main thread
+        qconnect(watch.timeout, lambda: mw.progress.want_cancel() and cancel.set())
+        watch.start(200)
 
         def progress(text: str) -> None:
             mw.taskman.run_on_main(lambda: mw.progress.update(label=f"{head}\n{text}" if text else head))
+
+        progress.cancelled = cancel.is_set
 
         def run(_col):
             # The previous step's window can still be open (aqt closes a window shown
@@ -202,7 +210,21 @@ if mw is not None:
             progress("")
             return work(progress)
 
-        QueryOp(parent=mw, op=run, success=then).failure(failed).with_progress(head).run_in_background()
+        def done(result) -> None:
+            watch.stop()
+            then(result)
+
+        def stopped(e: Exception) -> None:
+            watch.stop()
+            failed(e)
+
+        QueryOp(parent=mw, op=run, success=done).failure(stopped).with_progress(head).run_in_background()
+
+    def _why(e: Exception) -> str:
+        """An error for a message; a step the user cancelled says so."""
+        if isinstance(e, fmt.Cancelled):
+            return "cancelled"
+        return str(e) if isinstance(e, (ExportError, WifiError, backup.RestoreError)) else f"{type(e).__name__}: {e}"
 
     def _deck_counts(did: int) -> str:
         n = mw.col.db.scalar("select count() from cards where did = ? and odid = 0", did)
@@ -300,6 +322,8 @@ if mw is not None:
         return msg
 
     def _export_error(e: Exception) -> str:
+        if isinstance(e, fmt.Cancelled):
+            return "Cancelled. The decks on the reader are as they were."
         if isinstance(e, ExportError):
             return str(e)
         if isinstance(e, OSError):  # SD card full, removed, read-only, locked...
@@ -326,25 +350,34 @@ if mw is not None:
     def _backup_collection() -> None:
         """Anki's backup of the collection, in this add-on's own folder inside the
         profile's backup folder; the newest keep_backups stay."""
+        keep = _keep("keep_backups", backup.KEEP_BACKUPS)
+        if keep == 0:
+            return  # the user wants none
         folder = backup.collection_backup_folder(mw.pm.backupFolder())
         os.makedirs(folder, exist_ok=True)
         mw.col.create_backup(backup_folder=folder, force=True, wait_for_completion=True)
-        backup.prune_collection_backups(folder, _keep("keep_backups", backup.KEEP_BACKUPS))
+        backup.prune_collection_backups(folder, keep)
+        _backed_up.append(folder)
 
     def _merge_failed(e: Exception, what: str = "Merge") -> None:
         mw.reset()
         if isinstance(e, MergeWriteError):
-            showWarning(f"{what} stopped while writing to the collection: {e}\n\nIt may be partly changed. A "
-                        f"backup was made just before, in the folder {fmt.MENU_NAME} of Anki's backups: restore it "
-                        "with File > Switch Profile > Open Backup before syncing again. The reviews stay on the reader.")
+            made = (f"A backup was made just before, in the folder {fmt.MENU_NAME} of Anki's backups: restore it "
+                    "with File > Switch Profile > Open Backup before syncing again." if _backed_up else
+                    "No backup was made (keep_backups is 0 in the add-on's settings): restore one of Anki's own "
+                    "backups with File > Switch Profile > Open Backup before syncing again.")
+            showWarning(f"{what} stopped while writing to the collection: {e}\n\nIt may be partly changed. {made} "
+                        "The reviews stay on the reader.")
         else:  # nothing was written before this point
             showWarning(f"{what} failed. The collection was not changed and the reviews stay on the reader.\n\n{e}")
 
     def on_sync() -> None:
         _done.clear()
         _extra.clear()
+        _backed_up.clear()
         # "{dev}" is filled in by the box with the device chosen there.
-        target = _pick_target("Sync", "Adds the reviews done on the {dev} to Anki (after a backup), then, when Anki "
+        after = " (after a backup)" if _keep("keep_backups", backup.KEEP_BACKUPS) else ""
+        target = _pick_target("Sync", f"Adds the reviews done on the {{dev}} to Anki{after}, then, when Anki "
                               "has something new for them, puts the decks that changed on the {dev} out again with "
                               "their current schedule. You can add decks; decks "
                               "already on the {dev} are always synced (delete one on the {dev} to take it off).")
@@ -387,7 +420,20 @@ if mw is not None:
                                "anyway. No: stop, nothing is changed.)", defaultno=True):
                     return
                 checks.before_sync(mw.col, root, _state_dir(), firmware, clock_ok=True)
-            rd = readerdecks.read(mw.col, root, _chosen_before())
+            try:
+                rd = readerdecks.read(mw.col, root, _chosen_before())
+            except readerdecks.ReaderDecksError as e:
+                # Deck files without export.json: a Wi-Fi send that did not finish. With no
+                # reviews waiting on it, the decks can be written anew here.
+                left = pending_count(mw.col, root, _state_dir()) if e.unfinished else 0
+                if not e.unfinished or left:
+                    showWarning(f"Sync stopped before changing anything: {e}"
+                                + (f"\n\nIt also holds {left} reviews that are not in Anki yet." if left else ""))
+                    return
+                if not askUser(f"{e}\n\nOr write the decks anew here, over the unfinished ones (no reviews are "
+                               "waiting on the reader). Write them anew?", defaultno=True):
+                    return
+                rd = readerdecks.ReaderDecks()
             n = pending_count(mw.col, root, _state_dir(), any_collection=True) if rd.other_collection else 0
             if dev is None and "fw" not in (readerstate.read_json(os.path.join(root, fmt.SD_DIR, "state.json")) or {}):
                 # No version left on the card (a reader that has not opened these decks yet).
@@ -400,10 +446,12 @@ if mw is not None:
             return
         discard = False
         if rd.other_collection:
+            kept = ("are kept on this computer (the add-on's logs folder) but do not reach Anki"
+                    if _keep("keep_logs", readerstate.KEEP_LOGS) else
+                    "are lost (keep_logs is 0 in the add-on's settings: no logs are kept)")
             if not askUser(f"The {_dev()} holds decks of another Anki collection (another profile, or another "
                            f"computer's collection). Syncing here takes them off the {_dev()}"
-                           + (f"; its {n} reviews not yet in that collection are kept on this computer (the "
-                              "add-on's logs folder) but do not reach Anki" if n else "")
+                           + (f"; its {n} reviews not yet in that collection {kept}" if n else "")
                            + ".\n\nSync with this collection anyway?", defaultno=True):
                 return
             rd, discard = readerdecks.ReaderDecks(), True
@@ -424,14 +472,27 @@ if mw is not None:
             n, paths = missing_reviews(mw.col, _state_dir())
         except Exception:  # noqa: BLE001 — the kept logs are only a safety net
             n, paths = 0, []
-        if not n:
-            then([])
-        elif askUser(f"{n} reviews that were added from the {_dev()} are no longer in Anki (a backup restored, or a "
-                     "full download from AnkiWeb?). They are kept in the add-on's logs.\n\nAdd them again?"):
+        choice = _ask_readd(n) if n else "skip"
+        if choice == "add":
             then(paths)
-        else:
-            readerstate.decline(paths)  # not asked about again
+        elif choice == "skip":
+            if n:
+                readerstate.decline(paths)  # not asked about again
             then([])
+        # Cancel, Esc or closing the window: nothing is changed and the sync stops.
+
+    def _ask_readd(n: int) -> str | None:
+        """"add", "skip" (do not add, do not ask again) or None (cancel the sync)."""
+        box = QMessageBox(mw)
+        box.setWindowTitle(fmt.MENU_NAME)
+        box.setText(f"{n} reviews that were added from the {_dev()} are no longer in Anki (a backup restored, or a "
+                    "full download from AnkiWeb?). They are kept in the add-on's logs.\n\nAdd them again?")
+        add = box.addButton("Add again", QMessageBox.ButtonRole.AcceptRole)
+        skip = box.addButton("Don't add", QMessageBox.ButtonRole.DestructiveRole)
+        box.setEscapeButton(box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole))
+        box.setDefaultButton(add)
+        box.exec()
+        return "add" if box.clickedButton() is add else "skip" if box.clickedButton() is skip else None
 
     def _merge(dev: Device | None, root: str, rd, readd: list[str]) -> None:
         def merge_and_compare(_progress):
@@ -469,15 +530,16 @@ if mw is not None:
 
         def push_failed(e: Exception) -> None:
             if rep is None:
-                showWarning(f"Sending stopped: {e}\n\nSync again to finish sending: files already sent are not "
-                            "sent again.")
+                showWarning(f"Sending stopped: {_why(e)}\n\nSync again to finish sending: files already sent are "
+                            "not sent again.")
                 return
-            rep.notes.append(f"The reviews are in Anki, but the {_dev()} was not updated ({e}). Sync again "
+            rep.notes.append(f"The reviews are in Anki, but the {_dev()} was not updated ({_why(e)}). Sync again "
                              "over Wi-Fi: it goes on from the last file sent, and reviews already added are not "
                              "counted twice.")
             _done_summary(rep, None, None, rd, None)
 
-        _step(f"Sending to the {_dev()}...", lambda progress: push(dev, root, progress=progress), sent, push_failed)
+        _step(f"Sending to the {_dev()}... (Esc cancels)",
+              lambda progress: push(dev, root, progress=progress, cancelled=progress.cancelled), sent, push_failed)
 
     def _write(dev: Device | None, root: str, rd, rep, changes, discard: bool = False) -> None:
         """The reader's decks that changed, with their current schedule, into the staging
@@ -487,8 +549,7 @@ if mw is not None:
             if rep is None:
                 showWarning(_export_error(e))
                 return
-            reason = str(e) if isinstance(e, ExportError) else f"{type(e).__name__}: {e}"
-            rep.notes.append(f"The reviews are in Anki, but the decks on the {_dev()} were not updated ({reason}). "
+            rep.notes.append(f"The reviews are in Anki, but the decks on the {_dev()} were not updated ({_why(e)}). "
                              "Sync again to update them.")
             _done_summary(rep, None, None, rd, None)
 
@@ -498,20 +559,23 @@ if mw is not None:
             except OSError:
                 pass  # no room for a backup must not keep the reader from its decks
             return export_decks(mw.col, rd.roots, root, _state_dir(), excluded=rd.excluded, discard_pending=discard,
-                                progress=progress, device=_device(), changes=changes)
+                                progress=progress, device=_device(), changes=changes,
+                                keep_logs=_keep("keep_logs", readerstate.KEEP_LOGS), cancelled=progress.cancelled)
 
         def written(exp) -> None:
             _did(f"Converted {exp.converted} cards for the {_dev()}")
             _send(dev, root, rd, rep, exp, changes.reasons if changes is not None else [])
 
-        _step(f"Converting the cards for the {_dev()} (text, images, font)...", work, written, write_failed)
+        _step(f"Converting the cards for the {_dev()} (text, images, font)... (Esc cancels)", work, written,
+              write_failed)
 
     def _done_summary(rep, exp, sent: int | None, rd, why: list[str] | None) -> None:
         """`why`: the reasons the decks were exported again; [] with no export = kept as
         they were; None when the sync stopped before the reader was updated."""
         lines = []
         if rep is not None and (rep.reviews or rep.notes_deleted or rep.flags):
-            lines.append(f"Added {rep.reviews} reviews from the {_dev()} (a backup was made first).")
+            lines.append(f"Added {rep.reviews} reviews from the {_dev()}"
+                         + (" (a backup was made first)." if _backed_up else "."))
             if rep.readded:
                 lines.append(f"Of them, added again from the add-on's logs: {rep.readded}")
             if rep.flags:
@@ -525,8 +589,9 @@ if mw is not None:
             lines.append(f"No new reviews on the {_dev()}.")
         if exp is None and why == []:
             names = [mw.col.decks.name(d) for d in rd.roots if mw.col.decks.get(d, default=False)]
-            lines.append(f"On the {_dev()}: {', '.join(names) if names else 'no decks'} — unchanged, nothing new in "
-                         "Anki for them.")
+            lines.append(f"On the {_dev()}: {', '.join(names) if names else 'no decks'} — "
+                         + (f"the transfer that had stopped was finished ({sent} files sent)." if sent else
+                            "unchanged, nothing new in Anki for them."))
         if exp is not None:
             names = exp.deck_names
             where = f"sent to the {_dev()} ({sent} changed files)" if sent is not None else "written to the SD card"
@@ -573,26 +638,40 @@ if mw is not None:
 
     def on_restore() -> None:
         _done.clear()
+        _backed_up.clear()
         target = _pick_target("Restore from a backup", "Puts a backup of the decks on the {dev} back on it (the "
                               "add-on keeps one from before each sync that changed them). Reviews still on the "
                               "{dev} are added to Anki first.")
         if not target:
             return
+        if not _my_backups():  # before the reader is looked for
+            showWarning(f"There is no backup of an {_dev()} with this collection's decks yet. The add-on makes "
+                        "one before each sync that changes the decks on the reader.")
+            return
         if target == "wifi":
             root = _wifi_root()
             _connect(lambda dev, firmware: _pull_step(dev, root, lambda: _restore(dev, root, firmware)))
+            return
+        on_card = _card_device(target)
+        if on_card and on_card != _device():
+            showWarning(_mismatch(on_card, sd_card=True))
+        elif readerstate.foreign(target):
+            showWarning(f"{os.path.join(target, fmt.SD_DIR)} is a folder that this add-on did not write. Nothing "
+                        "was changed. Choose the top folder of the reader's SD card.")
         else:
             _restore(None, target, None)
 
-    def _restore(dev: Device | None, root: str, firmware: str | None) -> None:
-        mine = [b for b in backup.reader_backups(_state_dir())
+    def _my_backups() -> list[dict]:
+        """The reader backups of this collection and the chosen reader model, newest first."""
+        return [b for b in backup.reader_backups(_state_dir())
                 if b.get("collection") == fmt.collection_id(mw.col) and b.get("device") == _device()]
+
+    def _restore(dev: Device | None, root: str, firmware: str | None) -> None:
         problem = fmt.firmware_problem(firmware) if firmware is not None else None
-        if problem or not mine:
-            showWarning(problem or f"There is no backup of an {_dev()} with this collection's decks yet. The "
-                        "add-on makes one before each sync that changes the decks on the reader.")
+        if problem:
+            showWarning(problem)
             return
-        choice = _pick_backup(mine)
+        choice = _pick_backup(_my_backups())
         if choice is None:
             return
 
@@ -609,12 +688,13 @@ if mw is not None:
             mw.reset()
             _did(f"Added {rep.reviews} reviews to Anki" if rep.reviews else "No new reviews to add")
 
-            def put_back(_progress):
-                backup.restore(choice["path"], root, _state_dir())
-                if dev is not None:
-                    forget_sent(root)  # the reader's files are not known to be what was last sent
-                    return push(dev, root, progress=_progress)
-                return None
+            def put_back(progress):
+                # A restore of this backup that stopped while sending: the push sends the rest.
+                if dev is None or not resuming(root, choice["export_id"]):
+                    backup.restore(choice["path"], root, _state_dir())
+                    if dev is not None:
+                        forget_sent(root)  # the reader's files are not known to be what was last sent
+                return push(dev, root, progress=progress, cancelled=progress.cancelled) if dev is not None else None
 
             def done(sent) -> None:
                 where = f"sent to the {_dev()} ({sent} files)" if sent is not None else "written to the SD card"
@@ -624,10 +704,14 @@ if mw is not None:
                          + (f"\n\nAdded {rep.reviews} reviews from the {_dev()} to Anki first." if rep.reviews else ""))
 
             def failed(e: Exception) -> None:
-                showWarning(f"Putting the backup back stopped: {e}\n\nRestore again to finish: files already sent "
-                            "are not sent again." + (f" The {_dev()}'s reviews are in Anki." if rep.reviews else ""))
+                in_anki = f" The {_dev()}'s reviews are in Anki." if rep.reviews else ""
+                if isinstance(e, backup.RestoreError):  # refused before anything was removed
+                    showWarning(f"The backup was not put back: {e} Nothing was changed there.{in_anki}")
+                    return
+                showWarning(f"Putting the backup back stopped: {_why(e)}\n\nRestore again to finish: files already "
+                            f"sent are not sent again.{in_anki}")
 
-            _step(f"Putting the backup back on the {_dev()}...", put_back, done, failed)
+            _step(f"Putting the backup back on the {_dev()}... (Esc cancels)", put_back, done, failed)
 
         _step(f"Adding the {_dev()}'s reviews to Anki...", merge, merged, refused)
 
