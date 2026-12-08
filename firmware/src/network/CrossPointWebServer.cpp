@@ -3125,9 +3125,6 @@ void CrossPointWebServer::onWebSocketEvent(uint8_t num, WStype_t type, uint8_t* 
           }
 
           resetTaskWatchdogIfSubscribed();
-          // miniAnki: a client sending many small files to many folders (a folder per deck)
-          // need not ask for each folder first.
-          if (wsUploadPath.length() > 1) Storage.ensureDirectoryExists(wsUploadPath.c_str());
           if (Storage.exists(filePath.c_str())) {
             LOG_DBG("WS", "Upload collision: %s", filePath.c_str());
             wsServer->sendTXT(num, "ERROR:File already exists: " + wsUploadFileName);
@@ -3139,7 +3136,23 @@ void CrossPointWebServer::onWebSocketEvent(uint8_t num, WStype_t type, uint8_t* 
 
           // Open file for writing
           resetTaskWatchdogIfSubscribed();
-          if (!Storage.openFileForWrite("WS", filePath, wsUploadFile)) {
+          // miniAnki: a client sending many small files to many folders (a folder per deck)
+          // need not ask for each folder first. A missing folder is made only when the open
+          // fails, and never one with a protected name in its path (as /mkdir): that one
+          // must be there already.
+          bool protectedFolder = false;
+          for (int start = 1, end; start < static_cast<int>(wsUploadPath.length()); start = end + 1) {
+            end = wsUploadPath.indexOf('/', start);
+            if (end < 0) end = wsUploadPath.length();
+            protectedFolder = protectedFolder || isProtectedItemName(wsUploadPath.substring(start, end));
+          }
+          bool opened = (!protectedFolder || Storage.exists(wsUploadPath.c_str())) &&
+                        Storage.openFileForWrite("WS", filePath, wsUploadFile);
+          if (!opened && !protectedFolder && wsUploadPath.length() > 1 &&
+              Storage.ensureDirectoryExists(wsUploadPath.c_str())) {
+            opened = Storage.openFileForWrite("WS", filePath, wsUploadFile);
+          }
+          if (!opened) {
             wsServer->sendTXT(num, "ERROR:Failed to create file");
             wsUploadInProgress = false;
             wsUploadClientNum = 255;
