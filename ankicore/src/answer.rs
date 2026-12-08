@@ -110,7 +110,12 @@ impl<'a> CardStateUpdater<'a> {
             let params = config.fsrs_params;
             let fsrs = FSRS::new(params).ok_or(AnswerError::InvalidFsrsParams)?;
             card.decay = Some(get_decay_from_params(params));
-            if card.memory_state.is_none() && card.ctype != CardType::New {
+            // Anki computes a missing memory state here from the card's review history,
+            // or from its interval and ease (Card::set_memory_state): the exporter does
+            // that and sends the state. With no history and no interval Anki leaves it
+            // out and FSRS starts the card as new (a new card given a due date, a
+            // learning card moved into an FSRS deck): the same here.
+            if card.memory_state.is_none() && card.ctype != CardType::New && card.interval != 0 {
                 return Err(AnswerError::MissingMemoryState);
             }
             let days_elapsed = if let Some(last_review_time) = card.last_review_time {
