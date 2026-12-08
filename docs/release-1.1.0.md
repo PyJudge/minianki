@@ -78,5 +78,6 @@ Between steps 3 and 5 the reader opens no decks: it shows "Anki export is too ol
 
 All add-on and firmware tests pass, including a comparison of the merge with Anki's own sync server.
 
-[Hardware test: to be filled in — upgrade from 1.0 on the X4 Pro; X3, X4 and X4 Classic in the simulator only
-unless tested on the device.]
+Tested on the X4 Pro: the upgrade from 1.0 as above (the last 1.0 sync, the firmware from the SD card, the first
+1.1 sync over Wi-Fi with 4 decks, 2,913 cards and 20 MB of images), then studying. The X3, X4 and X4 Classic
+builds were tested in the simulator only.
