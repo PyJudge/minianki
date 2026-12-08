@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from datetime import datetime, timedelta
 
 from . import fmt, readerstate
 from .merger import NewerLogError, read_log
@@ -62,6 +64,16 @@ def before_sync(col, sd_root: str, state_dir: str, firmware: str | None = None, 
             raise ClockProblem(problem)
 
 
+def days_before(now: float, then: float, rollover: int) -> int:
+    """How many of Anki's days `then` is before `now`: a day starts at the rollover hour of
+    this computer's local time, so the dates are compared (a day of 23 or 25 hours, when
+    the clocks change, is still one day)."""
+    def day(t: float):
+        return (datetime.fromtimestamp(t) - timedelta(hours=rollover)).date()
+
+    return (day(now) - day(then)).days
+
+
 def clock_problem(col, state: dict, log) -> str | None:
     """The reader counts its days in another time zone than this computer: the day it
     gave its last answer (state.json "day", when it counted cards that day) is not the
@@ -70,8 +82,9 @@ def clock_problem(col, state: dict, log) -> str | None:
     if not any(d.get("new") or d.get("rev") for d in state.get("decks", [])) or not log.answers:
         return None
     last = max(e.answered_ms for e in log.answers) // 1000
-    # Anki's day number of that time: today's, less the day cutoffs since.
-    day = col.sched.today - (col.sched.day_cutoff - 1 - last) // 86400
+    # Anki's day number of that time: today's, less the days since.
+    rollover = col.get_config("rollover", None)
+    day = col.sched.today - days_before(time.time(), last, 4 if rollover is None else rollover)
     if day == state.get("day"):
         return None
     return ("The reader's clock is not in this computer's time zone: it counted its last answer on another day "

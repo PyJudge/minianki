@@ -49,6 +49,11 @@ DECKS_DIR = "decks"  # under SD_DIR: one folder per deck with cards, named by th
 LAUNCHER = "Anki.x3anki"
 
 
+class Cancelled(Exception):
+    """The user cancelled a long step (converting, sending). What was done so far is kept
+    where the next sync can go on from it; nothing half-made is left in use."""
+
+
 def addon_version() -> str:
     """This add-on's version (manifest.json "human_version", the repository's VERSION)."""
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "manifest.json"), encoding="utf-8") as f:

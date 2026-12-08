@@ -98,8 +98,26 @@ def save(state_dir: str, st: dict) -> None:
     keep_latest(os.path.dirname(path), KEEP_STATES, lambda n: n.endswith(".json"))
 
 
-def new_card(ak, nid: int, did: int, flag: bool) -> dict:
-    return {"rec": fmt.akcard_bytes(ak).hex(), "nid": nid, "did": did, "flag": 1 if flag else 0}
+def new_card(ak, nid: int, did: int, flag: int) -> dict:
+    """`flag`: Anki's flag colour (1-7), 0 for none. The reader shows any colour as "on"."""
+    return {"rec": fmt.akcard_bytes(ak).hex(), "nid": nid, "did": did, "flag": int(flag) & 7}
+
+
+# What tells the reader's /anki folder from someone's own "anki" folder: any of these in it
+# (cards.bin: an export of 1.0.x; sending.json: a Wi-Fi send that did not finish).
+OURS = ("export.json", "export.json.new", "state.json", "reviews.log", "sending.json", "cards.bin", fmt.DECKS_DIR)
+
+
+def ours(anki: str) -> bool:
+    """The folder `anki` holds something this add-on or the reader wrote."""
+    return any(os.path.exists(os.path.join(anki, f)) for f in OURS)
+
+
+def foreign(sd_root: str) -> bool:
+    """The folder has an /anki that this add-on did not write (someone's own "anki" or
+    "Anki" folder): never replaced."""
+    anki = os.path.join(sd_root, fmt.SD_DIR)
+    return os.path.isdir(anki) and bool(os.listdir(anki)) and not ours(anki)
 
 
 def record(c: dict):
@@ -114,9 +132,9 @@ def apply_log(st: dict, log, today: dict) -> None:
     for e in log.answers:
         if str(e.cid) in cards:
             cards[str(e.cid)]["rec"] = fmt.akcard_bytes(e.card).hex()
-    for fe in log.flags:
-        if str(fe.cid) in cards:
-            cards[str(fe.cid)]["flag"] = 1 if fe.marked else 0
+    for cid, on in {str(fe.cid): fe.marked for fe in log.flags}.items():  # the last one of each card
+        if cid in cards:
+            cards[cid]["flag"] = (cards[cid]["flag"] or 1) if on else 0  # on: the colour it had, else red
     nids = {de.nid for de in log.deletes}
     gone = deleted_deck_ids(st["export"], log.deleted_decks)
     for cid in [cid for cid, c in cards.items() if c["nid"] in nids or c["did"] in gone]:
@@ -222,7 +240,7 @@ def archive_log(state_dir: str, collection: str | None, export_id: str, text: st
     """Keeps a merged log on this computer and drops all but the `keep` newest. The
     same log kept twice (a sync that stopped before the reader's copy was removed)
     is one file. `kind`: "discarded-" for a log that was not merged."""
-    if not text.strip():
+    if not text.strip() or keep <= 0:
         return None
     folder = os.path.join(state_dir, "logs")
     os.makedirs(folder, exist_ok=True)

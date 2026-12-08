@@ -108,8 +108,9 @@ class MediaWriter:
         if inside and htmlmod.unescape(name) not in self.sources:
             self.sources[htmlmod.unescape(name)] = source_hash(self.media_dir, htmlmod.unescape(name))
         if inside and os.path.isfile(src):
-            st = os.stat(src)
-            key = f"{name}|{st.st_size}|{int(st.st_mtime)}|{max_w}x{max_h}|v{CONVERT_VERSION}"
+            # Named by the file's content: another image saved under the same name (even
+            # with the same size and time) is converted anew.
+            key = f"{name}|{self.sources[htmlmod.unescape(name)]}|{max_w}x{max_h}|v{CONVERT_VERSION}"
             if shapes:
                 key += "|" + repr(shapes)
             # In a subfolder named by the first two characters of its name, so that no folder

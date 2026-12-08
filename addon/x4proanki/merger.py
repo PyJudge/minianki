@@ -305,13 +305,39 @@ def missing_reviews(col, state_dir: str) -> tuple[int, list[str]]:
 def _from_queue(e: LogEntry) -> int | None:
     """The queue an answer started from, as far as its revlog fields tell (for an answer
     whose card state before it is not known): a new card (learning, last interval 0), a
-    review, or a learning card with a step of a day or more."""
+    review, or a learning card whose last step reached past the day's end (the revlog
+    holds such an interval in days, a positive number, and a shorter one in seconds, a
+    negative number: rslib scheduler/states/interval_kind.rs)."""
     _ivl, last_ivl, _factor, kind, _leech = e.revlog
     if kind == 0 and last_ivl == 0:
         return 0
     if kind == 1:
         return 2
-    return 3 if kind in (0, 2) and last_ivl <= -86400 else 1
+    return 3 if kind in (0, 2) and last_ivl > 0 else 1
+
+
+def _counted_in_anki(col, cid: int, day_start_ms: int, reader_ids: set[int]) -> tuple[bool, bool]:
+    """Whether Anki's history of today already holds an answer that counted the card as
+    a new card, and one that counted it as a review (answers other than those being
+    merged now, `reader_ids`): from the new queue (learning, last interval 0), and from
+    the review or day-learn queue (a review, or a learning step kept in days)."""
+    new = review = False
+    for rid, kind, last_ivl in col.db.all("select id, type, lastIvl from revlog where cid = ? and id >= ?", cid,
+                                          day_start_ms):
+        if rid not in reader_ids:
+            new |= kind == 0 and last_ivl == 0
+            review |= kind == 1 or (kind in (0, 2) and last_ivl > 0)
+    return new, review
+
+
+def _buried_in_anki_only(view, known: dict, reader, anki) -> bool:
+    """Anki buried the card (by hand, or a sibling was answered there) and the reader's
+    side did not: a change made in Anki. `reader`: the reader's card now. Not a change:
+    the reader hides the card too (exported buried, or it answered a sibling), or an
+    earlier merge today buried it for a sibling answered on the reader ("bury" in the
+    state). Yesterday's buried cards are unburied by now (Anki does it when the day is
+    asked for: rslib scheduler/service/mod.rs sched_timing_today)."""
+    return anki.queue in (-2, -3) and not view.hidden(known, reader) and known.get("bury") != view.today
 
 
 def merge_log(col, sd_root: str, state_dir: str, before_write=None, readd: list[str] = (),
@@ -329,6 +355,8 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None, readd: list[
                          "changed both in Anki and on the reader takes the later change.")
     not_merged = set(log.other_export) | set(_drop_deleted_decks(col, log, st, export))
     reader_today = readerstate.reader_today(sd_root, log.export_id)
+    if st is not None:
+        st["today"] = reader_today  # what the reader hides today, for the comparisons below
     view = readerstate.View(st, col.sched.today) if st is not None else None
 
     # The answers to merge: the reader's log, after those of kept logs the collection lost.
@@ -340,6 +368,7 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None, readd: list[
                 answers.append(e)
     answers += log.answers
     have = _in_history(col, [e.answered_ms for e in answers])
+    reader_ids = {e.answered_ms for e in answers}
     # Studied today, as Anki counts an answer (rslib/src/scheduler/answering/mod.rs
     # update_deck_stats_from_answer): answered from the new queue = a new card, from
     # the review or day-learn queue = a review. The queue an answer started from is
@@ -350,12 +379,16 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None, readd: list[
     answered_from: dict[int, list[tuple[int | None, int, int]]] = {}  # cid -> [(queue, taken_ms, at_ms)] today
     by_card: dict[int, list[LogEntry]] = {}
     seen: set[int] = set()
+    started: set[int] = set()  # cards whose answers of the reader's own log have begun
     for e in answers:
         known = view.cards.get(str(e.cid)) if view is not None and e.based else None
-        if e.cid not in reader_queue:
-            reader_queue[e.cid] = fmt.restored_queue(readerstate.record(known)) if known else _from_queue(e)
-        elif not e.based:
+        if not e.based:
             reader_queue[e.cid] = _from_queue(e)
+        elif e.cid not in started:
+            # The first answer of the reader's log starts from the reader's state at the last
+            # sync, also after answers of a log added again (those are older).
+            started.add(e.cid)
+            reader_queue[e.cid] = fmt.restored_queue(readerstate.record(known)) if known else _from_queue(e)
         if e.answered_ms in have or e.answered_ms in seen:
             rep.skipped_already_merged += e.based
         else:
@@ -395,9 +428,10 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None, readd: list[
         known = view.cards.get(str(cid)) if view is not None else None
         if view is not None and known is None and not any(not e.based for e in ents):
             raise RuntimeError(f"Card {cid} is not part of export {log.export_id}.")
-        # Burying is today's matter (the comparison after the merge looks at it): not a change here.
-        changed_in_anki = known is None or bool(card.odid) or not view.same(
-            known, fmt.reader_card(col, col.get_card(cid))[0], card.user_flag(), card.did, burying=False)
+        anki = fmt.reader_card(col, col.get_card(cid))[0]
+        changed_in_anki = known is None or bool(card.odid) \
+            or not view.same(known, anki, card.user_flag(), card.did, burying=False) \
+            or _buried_in_anki_only(view, known, ents[-1].card if ents else readerstate.record(known), anki)
         reader_mtime = max(e.answered_ms for e in ents) // 1000 if ents else None
         leeched = any(e.revlog[4] for e in ents)  # a note change in Anki: tagged whichever card wins
         if not changed_in_anki or (reader_mtime is not None and card.mod < reader_mtime):
@@ -406,7 +440,9 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None, readd: list[
             # answer). Only a flag changed: Anki's card is the reader's but for the flag.
             did = known["did"] if known else None
             deck = col.decks.get(did, default=False) if did else None
-            flag = (1 if fe.marked else 0) if fe is not None else (known["flag"] if known and ents else None)
+            # The reader knows a flag as on or off: on is the colour the card had (red if none).
+            colour = known["flag"] if known else 0
+            flag = ((colour or 1) if fe.marked else 0) if fe is not None else (colour if known and ents else None)
             p = _Planned(cid, "apply", rows, leeched, final=ents[-1].card if ents else None, flag=flag,
                          did=did if deck and not deck.get("dyn") else None, mtime=reader_mtime,
                          flag_logged=fe is not None)
@@ -416,10 +452,19 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None, readd: list[
             home = card.odid or card.did
         plan.append(p)
         # Counted where the card is after the merge, as Anki counts an answer in the card's deck.
-        for queue, taken_ms, _at in answered_from.get(cid, []):
+        # A card counts once a day as a new card and once as a review, as in one collection:
+        # what Anki already counted for it today (the card was studied there too, or its
+        # answers came with an earlier sync) is not counted again.
+        today_answers = answered_from.get(cid, [])
+        as_new, as_review = _counted_in_anki(col, cid, day_start_ms, reader_ids) if today_answers else (False, False)
+        for queue, taken_ms, _at in today_answers:
             d = studied.setdefault(home, [0, 0, 0])
-            d[0] += queue == 0
-            d[1] += queue in (2, 3)
+            if queue == 0 and not as_new:
+                d[0] += 1
+                as_new = True
+            elif queue in (2, 3) and not as_review:
+                d[1] += 1
+                as_review = True
             d[2] += taken_ms
 
     # Notes deleted on the reader. A deletion wins over changes made in Anki, as a
@@ -557,6 +602,8 @@ def _write(col, plan, delete_nids, rep, studied, answered_today, view) -> None:
             continue
         col.sched.bury_cards([sid], manual=False)
         col.db.execute("update cards set mod = ? where id = ?", at, sid)  # buried at the answer, as in Anki
+        if known is not None:
+            known["bury"] = view.today  # the reader's side buried it: not a change made in Anki
         buried += 1
     if buried:
         rep.notes.append(f"{buried} sibling cards of notes answered on the reader today are buried until "

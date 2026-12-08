@@ -72,16 +72,23 @@ def main() -> int:
     col.decks.remove([later])
 
     # From the reader's files: export.json and the X lines of its reviews.log (those of
-    # another export, or of a log 1.0.x left there, do not count).
+    # another export do not count).
     sd = os.path.join(tmp, "sd")
     decks = [{"id": ids[n], "name": n, "first": 0, "count": 1} for n in ("T", "T::L", "T::L::X", "T::R", "V")]
-    exp = {"version": 4, "collection": coll, "export_id": "e1", "roots": [ids["T"], ids["V"]], "excluded": [],
+    exp = {"version": 5, "collection": coll, "export_id": "e1", "roots": [ids["T"], ids["V"]], "excluded": [],
            "decks": decks}
-    write_export(sd, exp, {"reviews.log": "X,e1,7,1,1\nX,other,3,3,1\nX,e1,8,4,2\n",
-                           "reviews.merged-e1-3.log": "X,e1,3,3,1\n"})
+    logs = {"reviews.log": "X,e1,7,1,1\nX,other,3,3,1\nX,e1,8,4,2\n",
+            "reviews.merged-e1-3.log": "X,e1,3,3,1\n", "reviews.merged-other-4.log": "X,other,4,0,1\n"}
+    write_export(sd, exp, logs)
     got = rd.read(col, sd)
     check(names(rd.included(col, got.roots, got.excluded)) == ["T", "T::R"],
           f"X lines of this export in reviews.log take T::L and V off ({got})")
+    # An export of miniAnki 1.0.x (file layout 4): that reader also hid the decks of the X
+    # lines in the merged logs it kept, so they count too (T::R was deleted before a sync).
+    write_export(sd, dict(exp, version=4), logs)
+    got = rd.read(col, sd)
+    check(names(rd.included(col, got.roots, got.excluded)) == ["T"],
+          f"1.0.x export: the X lines of its merged logs count too ({got})")
 
     # A card-less root whose subdecks were all deleted on the reader goes too (the reader hides it).
     decks2 = [{"id": ids["T"], "name": "T", "first": 0, "count": 0},

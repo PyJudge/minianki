@@ -177,6 +177,9 @@ def anki_version() -> str:
 
 MAX_EXPORT_JSON = 96 * 1024  # what the reader reads (AnkiStore.cpp)
 MAX_STATE_JSON = 32 * 1024
+# Left free in the state.json an export writes: the reader's own copy is a little longer
+# (it adds its firmware version, and counts grow), and it must stay under the limit.
+STATE_JSON_ROOM = 256
 
 
 def _fresh(col) -> None:
@@ -199,21 +202,33 @@ def _settings(col) -> dict:
 
 def _notetype_source(col, mid: int) -> bytes:
     """What a note type gives its cards: templates, styling, field names. Read from the
-    collection's tables (the public API's copy can lag, see _fresh)."""
+    collection's tables (the public API's copy can lag, see _fresh). The templates' text
+    is in it as it is written, so a field name can be looked for."""
+    def raw(v) -> bytes:  # a blob comes from the database as a list of numbers
+        return bytes(v) if isinstance(v, (bytes, list, tuple)) else str(v).encode()
+
     try:
-        return repr((col.db.scalar("select config from notetypes where id = ?", mid),
-                     col.db.all("select ord, name, config from templates where ntid = ? order by ord", mid),
-                     col.db.all("select ord, name from fields where ntid = ? order by ord", mid))).encode()
+        parts = [raw(col.db.scalar("select config from notetypes where id = ?", mid))]
+        for row in col.db.all("select ord, name, config from templates where ntid = ? order by ord", mid) + \
+                col.db.all("select ord, name from fields where ntid = ? order by ord", mid):
+            parts += [raw(v) for v in row]
+        return b"\x1e".join(parts)
     except Exception:  # noqa: BLE001 — a collection without those tables: ask Anki instead
         m = col.models.get(mid) or {}
         return json.dumps([m.get("css"), m.get("tmpls"), [f.get("name") for f in m.get("flds", [])], m.get("type")],
-                          sort_keys=True).encode()
+                          sort_keys=True, ensure_ascii=False).encode()
+
+
+# Anki's special fields whose text is not the note's or the template's (rslib notetype/mod.rs
+# SPECIAL_FIELDS): what they show counts as a card's source when a template uses them.
+def _shows(src: bytes, field: bytes) -> bool:
+    return field + b"}}" in src  # "{{Tags}}", "{{#Tags}}", "{{text:Tags}}"
 
 
 def card_sources(col, did: int) -> dict[int, str]:
     """For each card of the deck, a hash of what its text is made from: its note's
-    fields, its template and its note type. Tags, the deck name and the card flag
-    count only when a template of the note type shows them."""
+    fields, its template and its note type. Tags, the deck's name, the note type's name
+    and the card flag count only when a template of the note type shows them."""
     out: dict[int, str] = {}
     types: dict[int, tuple[bytes, bool, bytes, bool]] = {}
     for cid, ord_, flags, mid, flds, tags in col.db.all(
@@ -221,10 +236,13 @@ def card_sources(col, did: int) -> dict[int, str]:
             "where c.did = ? and c.odid = 0", did):
         if mid not in types:
             src = _notetype_source(col, mid)
-            types[mid] = (hashlib.sha1(src).digest(), b"Tags" in src,
-                          col.decks.name(did).encode() if b"Deck" in src else b"", b"CardFlag" in src)
-        digest, uses_tags, deck_name, uses_flag = types[mid]
-        out[cid] = hashlib.sha1(digest + deck_name + f"\x1e{ord_}\x1e{flds}\x1e{tags if uses_tags else ''}\x1e"
+            # {{Deck}} and {{Subdeck}} show the deck's name, {{Type}} the note type's.
+            names = (col.decks.name(did).encode() if _shows(src, b"Deck") or _shows(src, b"Subdeck") else b"") + \
+                (str(col.db.scalar("select name from notetypes where id = ?", mid)).encode()
+                 if _shows(src, b"Type") else b"")
+            types[mid] = (hashlib.sha1(src).digest(), _shows(src, b"Tags"), names, _shows(src, b"CardFlag"))
+        digest, uses_tags, names, uses_flag = types[mid]
+        out[cid] = hashlib.sha1(digest + names + f"\x1e{ord_}\x1e{flds}\x1e{tags if uses_tags else ''}\x1e"
                                 f"{flags & 7 if uses_flag else ''}".encode()).hexdigest()[:12]
     return out
 
@@ -478,7 +496,8 @@ def finish_sync(sd_root: str) -> None:
         os.remove(path)
 
 
-def _convert_deck(col, did: int, out: str, old: str, width: int, rep: ExportReport, report) -> dict:
+def _convert_deck(col, did: int, out: str, old: str, width: int, rep: ExportReport, report,
+                  stop_if_cancelled=lambda: None) -> dict:
     """Writes the deck's cards.bin, text.bin and images into the new folder `out`
     (images converted before are taken from `old`). Returns its record for the
     reader state (card ids in file order, sources) with each card's state in "_cards"."""
@@ -499,6 +518,7 @@ def _convert_deck(col, did: int, out: str, old: str, width: int, rep: ExportRepo
     with open(os.path.join(out, "cards.bin"), "wb") as cards_f, open(os.path.join(out, "text.bin"), "wb") as text_f:
         for cid in col.db.list("select id from cards where did = ? and odid = 0 order by due, ord", did):
             if rep.converted % 50 == 0:
+                stop_if_cancelled()
                 report(f"Converting cards... {rep.converted} done")
             card = col.get_card(cid)
             ak, computed = fmt.reader_card(col, card)
@@ -520,7 +540,7 @@ def _convert_deck(col, did: int, out: str, old: str, width: int, rep: ExportRepo
             # The deck index in the record is not used: the reader knows the deck by its folder.
             cards_f.write(fmt.record_bytes(ak, card.nid, 0, text_off, flags, card.mod, card.ord))
             cids.append(cid)
-            cards[str(cid)] = {**readerstate.new_card(ak, card.nid, did, bool(card.user_flag())),
+            cards[str(cid)] = {**readerstate.new_card(ak, card.nid, did, card.user_flag()),
                                "src": sources.get(cid)}
             rep.converted += 1
     media.prune()
@@ -565,10 +585,11 @@ def _reader_state_json(col, export: dict, decks: dict, old: dict | None, kept: s
                 entry["practiced"] = done
         out_decks.append(entry)
     state = {"export_id": export["export_id"], "seq": 0, "day": today, "decks": out_decks}
-    # A buried note stays buried when all its cards are in decks that stay: a deck made
-    # again carries Anki's buried cards in its own records.
-    remade_notes = {c["nid"] for c in cards.values() if c["did"] not in kept}
-    buried = [v for v in before.get("buried", []) if (v >> 3) not in remade_notes]
+    # A buried note stays buried while it has a card in a deck that stays (that card is
+    # hidden by this list alone); a deck made again carries Anki's buried cards in its
+    # own records.
+    kept_notes = {c["nid"] for c in cards.values() if c["did"] in kept}
+    buried = [v for v in before.get("buried", []) if (v >> 3) in kept_notes]
     if buried:
         state["buried"] = buried
     return state
@@ -581,7 +602,8 @@ def _dump(obj: dict, limit: int) -> str | None:
 
 def export_decks(col, deck_ids: list[int], sd_root: str, state_dir: str, font_file: str | None = None,
                  discard_pending: bool = False, progress=None, excluded: list[int] = (),
-                 device: str = fmt.DEFAULT_DEVICE, changes: Changes | None = None) -> ExportReport:
+                 device: str = fmt.DEFAULT_DEVICE, changes: Changes | None = None,
+                 keep_logs: int = readerstate.KEEP_LOGS, cancelled=lambda: False) -> ExportReport:
     """Writes /anki/*, /.fonts/X3Anki and /Anki.x3anki under sd_root, and the reader
     state under state_dir. `deck_ids` are the reader's roots (each with its
     subdecks) and `excluded` the subdecks deleted on the reader (readerdecks.py);
@@ -593,14 +615,14 @@ def export_decks(col, deck_ids: list[int], sd_root: str, state_dir: str, font_fi
     the note types' CSS `.card { font-family }`. `discard_pending` exports even
     when the card holds unmerged reviews (their log is kept on this computer).
     `progress(text)` is called now and then with a status line. `device` (a
-    fmt.DEVICES id) sets the image width and is written to export.json."""
+    fmt.DEVICES id) sets the image width and is written to export.json.
+    `cancelled()` is asked before each deck and every few cards: when true, what was
+    prepared is dropped (the export on the card stays) and fmt.Cancelled is raised."""
     report = progress or (lambda _text: None)
     rep = ExportReport()
     restore_interrupted(sd_root)
     out_dir = os.path.join(sd_root, fmt.SD_DIR)
-    ours = ("export.json", "cards.bin", "reviews.log", "state.json", fmt.DECKS_DIR)
-    if os.path.isdir(out_dir) and os.listdir(out_dir) and not any(
-            os.path.exists(os.path.join(out_dir, f)) for f in ours):
+    if readerstate.foreign(sd_root):
         # Replacing it would delete someone's own "anki"/"Anki" folder.
         raise ExportError(f"{out_dir} is a folder that this add-on did not write. Choose the top folder of the "
                           f"reader's SD card instead.")
@@ -630,7 +652,9 @@ def export_decks(col, deck_ids: list[int], sd_root: str, state_dir: str, font_fi
     deck_recs: dict[str, dict] = {}
     cards: dict[str, dict] = {}
     chars: set[str] = set("0123456789 Again Good Flag Unflag Practice")
-    for did in tree:
+
+    def _deck_json(did: int) -> dict:
+        """Makes or keeps the deck's folder; returns the deck's entry for export.json."""
         deck = col.decks.get(did)
         preset = fmt.deck_preset_json(col, deck)  # the deck's own desired retention included
         key = json.dumps(preset, sort_keys=True)
@@ -644,7 +668,8 @@ def export_decks(col, deck_ids: list[int], sd_root: str, state_dir: str, font_fi
             day = old_decks.get(did, {}).get("day", old["export"].get("today", today))
         elif did in with_cards:
             rec = _convert_deck(col, did, _new(os.path.join(decks_dir, str(did))),
-                                os.path.join(decks_dir, str(did)), fmt.DEVICES[device]["width"], rep, report)
+                                os.path.join(decks_dir, str(did)), fmt.DEVICES[device]["width"], rep, report,
+                                stop_if_cancelled)
             cards.update(rec.pop("_cards"))
             if rec["cards"]:
                 rep.remade.append(did)
@@ -659,9 +684,21 @@ def export_decks(col, deck_ids: list[int], sd_root: str, state_dir: str, font_fi
         # and studies a parent together with its subdecks.
         chars.update(deck["name"])
         # A limit the deck does not have is left out (the reader reads all of export.json into memory).
-        decks_json.append({"id": did, "name": deck["name"], "preset": preset_index[key],
-                           "count": len(rec["cards"]) if rec else 0, "day": day,
-                           **{k: v for k, v in _deck_limits(deck, today).items() if v is not None}})
+        return {"id": did, "name": deck["name"], "preset": preset_index[key],
+                "count": len(rec["cards"]) if rec else 0, "day": day,
+                **{k: v for k, v in _deck_limits(deck, today).items() if v is not None}}
+
+    def stop_if_cancelled() -> None:
+        if cancelled():
+            raise fmt.Cancelled()
+
+    try:
+        for did in tree:
+            stop_if_cancelled()
+            decks_json.append(_deck_json(did))
+    except fmt.Cancelled:
+        restore_interrupted(sd_root)  # drops what was prepared (the deck files are closed by now)
+        raise
     rep.decks = len(decks_json)
     rep.cards = sum(d["count"] for d in decks_json)
 
@@ -708,15 +745,15 @@ def export_decks(col, deck_ids: list[int], sd_root: str, state_dir: str, font_fi
     export_text = _dump(export, MAX_EXPORT_JSON)
     # Too long for the reader: without the buried notes (their siblings come back), then
     # without the practice lists, as the reader itself saves it (AnkiStore.cpp saveState).
-    state_text = _dump(state, MAX_STATE_JSON)
+    state_text = _dump(state, MAX_STATE_JSON - STATE_JSON_ROOM)
     if state_text is None:
         state.pop("buried", None)
-        state_text = _dump(state, MAX_STATE_JSON)
+        state_text = _dump(state, MAX_STATE_JSON - STATE_JSON_ROOM)
     if state_text is None:
         for d in state["decks"]:
             d["mistakes"] = []
             d.pop("practiced", None)
-        state_text = _dump(state, MAX_STATE_JSON)
+        state_text = _dump(state, MAX_STATE_JSON - STATE_JSON_ROOM)
     if export_text is None or state_text is None:
         restore_interrupted(sd_root)
         raise ExportError(f"{len(decks_json)} decks are more than the reader can list. Put fewer decks on it "
@@ -742,7 +779,7 @@ def export_decks(col, deck_ids: list[int], sd_root: str, state_dir: str, font_fi
     if pending:
         with open(os.path.join(out_dir, "reviews.log"), encoding="utf-8", errors="replace") as f:
             readerstate.archive_log(state_dir, before.get("collection"), before.get("export_id", ""), f.read(),
-                                    kind="discarded-")
+                                    keep_logs, kind="discarded-")
     readerstate.move_legacy_logs(sd_root, state_dir, before.get("export_id"))
     _commit(sd_root)
     return rep

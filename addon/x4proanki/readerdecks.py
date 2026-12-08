@@ -15,11 +15,12 @@ import json
 import os
 from dataclasses import dataclass, field
 
-from . import fmt
+from . import fmt, readerstate
 
 
 class ReaderDecksError(RuntimeError):
     """The reader's files do not say which decks it has: stop rather than guess."""
+    unfinished = False  # deck files without export.json: a send that did not finish
 
 
 @dataclass
@@ -85,18 +86,22 @@ def remove(col, rd: ReaderDecks, did: int) -> None:
         rd.excluded.append(did)
 
 
-def deleted_deck_indices(sd_root: str, export_id: str) -> list[int]:
+def deleted_deck_indices(sd_root: str, export_id: str, legacy: bool = False) -> list[int]:
     """export.json deck indexes deleted on the reader (`X,export_id,seq,deck_index,ms`
-    lines of its reviews.log)."""
+    lines of its reviews.log). `legacy`: an export of miniAnki 1.0.x, whose reader also
+    went by the X lines of the merged logs that version left on it."""
     out: list[int] = []
-    try:
-        with open(os.path.join(sd_root, fmt.SD_DIR, "reviews.log"), encoding="utf-8", errors="replace") as f:
-            for line in f:
-                p = line.strip().split(",")
-                if len(p) == 5 and p[0] == "X" and p[1] == export_id and p[3].isdigit():
-                    out.append(int(p[3]))
-    except FileNotFoundError:
-        pass
+    paths = (readerstate.legacy_logs(sd_root, f"reviews.merged-{export_id}-") if legacy else []) + \
+        [os.path.join(sd_root, fmt.SD_DIR, "reviews.log")]
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    p = line.strip().split(",")
+                    if len(p) == 5 and p[0] == "X" and p[1] == export_id and p[3].isdigit():
+                        out.append(int(p[3]))
+        except FileNotFoundError:
+            pass
     return out
 
 
@@ -130,9 +135,11 @@ def read(col, sd_root: str, chosen_before: list[int] | None = None) -> ReaderDec
         if os.path.exists(os.path.join(d, fmt.DECKS_DIR)) or os.path.exists(os.path.join(d, "cards.bin")):
             # Cards without their list: a transfer that did not finish (on Wi-Fi the add-on
             # finishes it). Going on would take the reader's decks off it.
-            raise ReaderDecksError(f"The reader has cards but no {fmt.SD_DIR}/export.json (a transfer that did not "
-                                   "finish?). Sync over Wi-Fi from the computer that sent them, or copy the folder "
-                                   "back from a backup.")
+            e = ReaderDecksError(f"The reader has cards but no {fmt.SD_DIR}/export.json (a transfer that did not "
+                                 "finish?). Sync over Wi-Fi from the computer that sent them, or put a backup "
+                                 f"back with Tools > {fmt.MENU_NAME}: Restore the reader from a backup...")
+            e.unfinished = True
+            raise e
         return ReaderDecks()
     try:
         with open(path, encoding="utf-8") as f:
@@ -157,7 +164,8 @@ def read(col, sd_root: str, chosen_before: list[int] | None = None) -> ReaderDec
         ids = [by_name.get(d["name"]) for d in decks]
         rd.roots = [i for i in (chosen_before or []) if i in names] or \
             [i for i, d in zip(ids, decks) if i and d.get("count", 0) > 0]
-    for di in sorted(gone_on_reader(export, deleted_deck_indices(sd_root, export.get("export_id", "")))):
+    legacy = export.get("version", 0) < fmt.FORMAT_VERSION
+    for di in sorted(gone_on_reader(export, deleted_deck_indices(sd_root, export.get("export_id", ""), legacy))):
         if 0 <= di < len(ids) and ids[di] in names:
             remove(col, rd, ids[di])
     return rd
