@@ -18,6 +18,9 @@ you had done them there.
   Intervals are checked against Anki's engine, and daily limits and card order follow Anki's rules.
 - **Safe sync.** Your collection is backed up first, then your reviews are merged with the same rules as Anki's sync.
   Your next AnkiWeb sync works as usual.
+- **Only what changed.** After the first sync, only the decks that changed are sent to the reader again.
+  The add-on keeps backups of the reader's decks; `Tools > miniAnki: Restore the reader from a backup...`
+  puts one back.
 
 <p align="center"><img src="docs/media/sync.gif" alt="Syncing with Anki" width="640"></p>
 

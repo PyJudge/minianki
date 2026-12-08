@@ -18,6 +18,8 @@ miniAnki を使うと、Xteink の電子書籍リーダー（X3、X4、X4 Classi
   復習間隔は Anki のエンジンと照合して検証しており、1日の上限やカードの順番も Anki のルールに従います。
 - **安全な同期。** Anki の同期と同じルールで復習記録を統合し、その前にコレクションをバックアップします。
   その後の AnkiWeb 同期にも影響しません。
+- **変更分だけ送信。** 最初の同期のあとは、変更のあったデッキだけをリーダーに送り直します。アドオンはリーダーの
+  デッキのバックアップを残し、`Tools > miniAnki: Restore the reader from a backup...` で戻せます。
 
 <p align="center"><img src="docs/media/sync.gif" alt="Anki と同期しているところ" width="640"></p>
 

@@ -18,6 +18,9 @@ llegan a Anki exactamente como si los hubieras hecho allí.
   Los intervalos se han comprobado con el motor de Anki, y los límites diarios y el orden de las tarjetas siguen sus reglas.
 - **Sincronización segura.** Los repasos se combinan con las mismas reglas que la sincronización de Anki, después de
   hacer una copia de seguridad de tu colección. La siguiente sincronización con AnkiWeb funciona con normalidad.
+- **Solo lo que cambió.** Después de la primera sincronización solo se envían de nuevo al lector los mazos que
+  cambiaron. El complemento guarda copias de los mazos del lector;
+  `Tools > miniAnki: Restore the reader from a backup...` restaura una.
 
 <p align="center"><img src="docs/media/sync.gif" alt="Sincronizando con Anki" width="640"></p>
 

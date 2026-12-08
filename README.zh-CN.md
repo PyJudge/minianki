@@ -17,6 +17,8 @@
   复习间隔已与 Anki 引擎对照验证，每日上限和卡片顺序也遵循 Anki 的规则。
 - **安全同步。** 按照与 Anki 同步相同的规则合并记录，合并前会先备份你的集合。
   之后的 AnkiWeb 同步照常进行。
+- **只发送有变化的内容。** 第一次同步之后，只把有变化的牌组重新发送到阅读器。插件会保留阅读器牌组的备份，
+  可用 `Tools > miniAnki: Restore the reader from a backup...` 恢复。
 
 <p align="center"><img src="docs/media/sync.gif" alt="与 Anki 同步" width="640"></p>
 
