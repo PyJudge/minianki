@@ -26,6 +26,7 @@ MAX_IMAGE_H = 400
 # anti-aliased strokes of small screenshot text get darker.
 _INK_LUT = bytes(255 if v >= 236 else round(255 * (v / 236) ** 1.6) for v in range(256))
 CONVERT_VERSION = 5  # part of the cache key: bump when the conversion changes
+BUCKET = 2  # an image is in the subfolder named by this many first characters of its name (256 subfolders)
 # How the reader turns gray into the black and white dots of a card page: a 4x4
 # ordered dither to 4 levels (firmware lib/Epub/Epub/converters/DitherUtils.h,
 # applyBayerDither4Level), then, drawing in black and white, a 2x2 pattern for the
@@ -91,7 +92,8 @@ class MediaWriter:
         return key
 
     def convert(self, name: str, width: int | None = None, height: int | None = None) -> str | None:
-        """Media file name (+ the size the card asks for) -> output PNG name, or None."""
+        """Media file name (+ the size the card asks for) -> output PNG name ("<2 hex>/<16
+        hex>.png", relative to the deck's folder), or None."""
         max_w = min(self.max_w, width) if width else self.max_w
         max_h = min(MAX_IMAGE_H, height) if height else MAX_IMAGE_H
         ck = (name, max_w, max_h)
@@ -110,8 +112,14 @@ class MediaWriter:
             key = f"{name}|{st.st_size}|{int(st.st_mtime)}|{max_w}x{max_h}|v{CONVERT_VERSION}"
             if shapes:
                 key += "|" + repr(shapes)
-            out_name = hashlib.sha1(key.encode()).hexdigest()[:16] + ".png"
-            out_path = os.path.join(self.out_dir, out_name)
+            # In a subfolder named by the first two characters of its name, so that no folder
+            # holds many files: the reader's file system reads a folder from its start to find
+            # or make a file (measured on an X4 Pro: 0.07 s to write a small file into an empty
+            # folder, 0.96 s into one of 2,936 files).
+            stem = hashlib.sha1(key.encode()).hexdigest()[:16]
+            out_name = f"{stem[:BUCKET]}/{stem}.png"
+            out_path = os.path.join(self.out_dir, stem[:BUCKET], stem + ".png")
+            os.makedirs(os.path.dirname(out_path), exist_ok=True)
             pxc_path = out_path[:-4] + ".pxc"
             if os.path.exists(out_path) or self._write_png(src, out_path, max_w, max_h, shapes):
                 if not os.path.exists(pxc_path):
@@ -129,9 +137,15 @@ class MediaWriter:
     def prune(self) -> None:
         """Removes converted images (and their .pxc) no card of this export uses."""
         used = {v[:-4] for v in self.cache.values() if v}
-        for f in os.listdir(self.out_dir):
-            if f.endswith((".png", ".pxc")) and f[:-4] not in used:
-                os.remove(os.path.join(self.out_dir, f))
+        for bucket in os.listdir(self.out_dir):
+            folder = os.path.join(self.out_dir, bucket)
+            if not os.path.isdir(folder):
+                continue
+            for f in os.listdir(folder):
+                if f.endswith((".png", ".pxc")) and f"{bucket}/{f[:-4]}" not in used:
+                    os.remove(os.path.join(folder, f))
+            if not os.listdir(folder):
+                os.rmdir(folder)
 
     def _write_png(self, src: str, dst: str, max_w: int, max_h: int, shapes: tuple = ()) -> bool:
         img = QImage(src)

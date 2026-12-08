@@ -7,14 +7,18 @@ build their AkConfig from that JSON, so they schedule with identical inputs.
 from __future__ import annotations
 
 import ctypes as C
+import json
+import os
+import re
 import secrets
 import struct
 
 from .akffi import AkCard, AkConfig, AkDayCutoff
 
-FORMAT_VERSION = 4  # 2: text.bin also holds the answer without the question; 3: card mtime and template;
-# 4: export.json roots/excluded (the decks the reader keeps) and deck ids; X log lines (deck deleted on the reader)
-READABLE_VERSIONS = (3, 4)  # a 3 is read for merging and to carry its decks over
+FORMAT_VERSION = 5  # 2: text.bin also holds the answer without the question; 3: card mtime and template;
+# 4: export.json roots/excluded (the decks the reader keeps) and deck ids; X log lines (deck deleted on the reader);
+# 5: a folder per deck (decks/<deck id>/cards.bin, text.bin and its images), today's data in state.json only
+READABLE_VERSIONS = (3, 4, 5)  # a 3 or 4 is read for merging its log and to carry its decks over
 # The readers this add-on syncs (the user picks one; its id goes to export.json
 # "device"). The SD format and the merge are the same for all; only these differ.
 # status: what /api/status "device" says (the X3/X4 firmware: "X3"/"X4"; S3 boards:
@@ -41,7 +45,40 @@ def device_from_status(name: str) -> str | None:
 
 MENU_NAME = "miniAnki"
 SD_DIR = "anki"
+DECKS_DIR = "decks"  # under SD_DIR: one folder per deck with cards, named by the deck id
 LAUNCHER = "Anki.x3anki"
+
+
+def addon_version() -> str:
+    """This add-on's version (manifest.json "human_version", the repository's VERSION)."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "manifest.json"), encoding="utf-8") as f:
+        return json.load(f)["human_version"]
+
+
+_RE_FIRMWARE = re.compile(r"minianki(\d+)\.(\d+)\.(\d+)")
+
+
+def firmware_problem(version: str | None) -> str | None:
+    """Why a reader whose firmware reports `version` (/api/status "version", or state.json
+    "fw": "<CrossPoint>-minianki<x.y.z>-<commit>") cannot be synced by this add-on; None
+    when it can. Rule: the same major.minor as the add-on (the file layout changes with
+    a minor version; firmware and add-on are released together)."""
+    mine = addon_version()
+    m = _RE_FIRMWARE.search(version or "")
+    if not m:
+        return (f"The reader does not run the miniAnki firmware (it reports version {version or 'unknown'}). "
+                f"Install miniAnki {mine} on it first (Settings > System > SD Card Firmware Update).")
+    theirs = tuple(map(int, m.groups()))
+    want = tuple(map(int, mine.split(".")[:2]))
+    if theirs[:2] == want:
+        return None
+    name = ".".join(map(str, theirs))
+    if theirs[:2] < want:
+        return (f"The reader runs miniAnki firmware {name}, which cannot read the decks this add-on ({mine}) "
+                f"writes. Update the reader's firmware to {mine} first (Settings > System > SD Card Firmware "
+                "Update), then sync again. Its reviews stay on the reader until then.")
+    return (f"The reader runs miniAnki firmware {name}, newer than this add-on ({mine}). Update the add-on, "
+            "then sync again.")
 # note id, deck index, flags, text offset, card mtime (s), template index, padding
 RECORD_TAIL = struct.Struct("<qHHIIHH")
 RECORD_SIZE = C.sizeof(AkCard) + RECORD_TAIL.size
@@ -192,6 +229,65 @@ def apply_akcard_to_card(a: AkCard, card) -> None:
     )
     for name in OPTIONAL_FIELDS:
         setattr(card, name, getattr(a, name) if getattr(a, "has_" + name) else None)
+
+
+def restored_queue(a: AkCard) -> int:
+    """The queue of a buried card (-2, -3) once it is unburied, as Anki restores it at the
+    day rollover (rslib scheduler/filtered/card.rs restore_queue_from_type) and the reader
+    does (AnkiStore.cpp restoreBuried); any other card's queue as it is."""
+    if a.queue not in (-2, -3):
+        return a.queue
+    if a.ctype in (1, 3):  # learning, relearning: intraday when due is a time
+        return 1 if a.due > 1_000_000_000 else 3
+    return 0 if a.ctype == 0 else 2
+
+
+_EXACT = ("ctype", "due", "interval", "ease_factor", "reps", "lapses", "remaining_steps", "has_original_position",
+          "has_memory_state", "has_desired_retention", "has_decay", "has_last_review_time")
+_VALUES = (("original_position", "has_original_position", False), ("last_review_time", "has_last_review_time", False),
+           ("stability", "has_memory_state", True), ("difficulty", "has_memory_state", True),
+           ("desired_retention", "has_desired_retention", True), ("decay", "has_decay", True))
+
+
+def same_schedule(a: AkCard, b: AkCard) -> bool:
+    """The two cards hold the same schedule. Burying is left out (the queues are compared
+    unburied); decimals may differ by a rounding (the reader's log keeps 2 to 4 places)."""
+    if any(getattr(a, f) != getattr(b, f) for f in _EXACT) or restored_queue(a) != restored_queue(b):
+        return False
+    for name, has, decimal in _VALUES:
+        if getattr(a, has):
+            x, y = getattr(a, name), getattr(b, name)
+            if (abs(x - y) > 2e-4 + 1e-6 * abs(x)) if decimal else x != y:
+                return False
+    return True
+
+
+def last_review_secs(col, cid: int) -> int | None:
+    # rslib storage/revlog/time_of_last_review.sql
+    v = col.db.scalar(
+        "select id / 1000 from revlog where cid = ? and ease between 1 and 4 and (type != 3 or factor != 0) "
+        "order by id desc limit 1",
+        cid,
+    )
+    return int(v) if v is not None else None
+
+
+def reader_card(col, card) -> tuple[AkCard, bool]:
+    """The card as the reader gets it: Anki's card, with the FSRS memory state computed
+    when it is missing and the last review time taken from the history when the card has
+    none (the reader needs both to schedule). Also whether the memory state was computed."""
+    from anki.cards import FSRSMemoryState
+
+    computed = False
+    if card.type != 0:
+        if card.memory_state is None and col.get_config("fsrs", False):
+            ms = col.compute_memory_state(card.id)
+            if ms.stability is not None:
+                card.memory_state = FSRSMemoryState(stability=ms.stability, difficulty=ms.difficulty)
+                computed = True
+        if card.last_review_time is None:
+            card.last_review_time = last_review_secs(col, card.id)
+    return akcard_from_card(card), computed
 
 
 def akcard_bytes(a: AkCard) -> bytes:

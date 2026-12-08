@@ -1,11 +1,12 @@
 """Which Anki decks are on the reader (see docs/DESIGN.md).
 
-The reader keeps the choice: export.json (version 4) holds `roots` (decks the user
+The reader keeps the choice: export.json (version 4 on) holds `roots` (decks the user
 put on it with Sync, each with its subdecks, also ones made later in Anki) and
 `excluded` (subdecks of a root deleted on the reader). A deck is on the reader
 when its nearest ancestor-or-self in roots + excluded is a root. Decks deleted on
-the reader since the export are `X` lines in the logs of that export. Decks gone
-from Anki are simply not there.
+the reader since the last sync are `X` lines in its reviews.log (the log stays on
+the reader until a sync ends, so a sync that stops keeps them). Decks gone from
+Anki are simply not there.
 """
 
 from __future__ import annotations
@@ -84,29 +85,18 @@ def remove(col, rd: ReaderDecks, did: int) -> None:
         rd.excluded.append(did)
 
 
-def logs_of(sd_root: str, export_id: str) -> list[str]:
-    """reviews.log and the merged logs of this export (a sync can stop after
-    renaming the log, before the new export reaches the reader)."""
-    d = os.path.join(sd_root, fmt.SD_DIR)
-    try:
-        names = os.listdir(d)
-    except OSError:
-        return []
-    out = sorted(n for n in names if n.startswith(f"reviews.merged-{export_id}-") and n.endswith(".log"))
-    if "reviews.log" in names:
-        out.append("reviews.log")
-    return [os.path.join(d, n) for n in out]
-
-
 def deleted_deck_indices(sd_root: str, export_id: str) -> list[int]:
-    """export.json deck indexes deleted on the reader (`X,export_id,seq,deck_index,ms`)."""
+    """export.json deck indexes deleted on the reader (`X,export_id,seq,deck_index,ms`
+    lines of its reviews.log)."""
     out: list[int] = []
-    for path in logs_of(sd_root, export_id):
-        with open(path, encoding="utf-8", errors="replace") as f:
+    try:
+        with open(os.path.join(sd_root, fmt.SD_DIR, "reviews.log"), encoding="utf-8", errors="replace") as f:
             for line in f:
                 p = line.strip().split(",")
                 if len(p) == 5 and p[0] == "X" and p[1] == export_id and p[3].isdigit():
                     out.append(int(p[3]))
+    except FileNotFoundError:
+        pass
     return out
 
 
@@ -115,16 +105,6 @@ def deleted_subtree(export: dict, indices: list[int]) -> set[int]:
     decks = export.get("decks", [])
     tops = [decks[i]["name"] for i in indices if 0 <= i < len(decks)]
     return {i for i, d in enumerate(decks) if any(under(d["name"], t) for t in tops)}
-
-
-def card_decks(export: dict, cids_in_order: list[str]) -> dict[int, int]:
-    """card id -> export.json deck index, from the snapshot's cards (in export order)."""
-    out: dict[int, int] = {}
-    for di, d in enumerate(export.get("decks", [])):
-        for i in range(d.get("first", 0), d.get("first", 0) + d.get("count", 0)):
-            if i < len(cids_in_order):
-                out[int(cids_in_order[i])] = di
-    return out
 
 
 def gone_on_reader(export: dict, indices: list[int]) -> set[int]:
@@ -147,7 +127,7 @@ def read(col, sd_root: str, chosen_before: list[int] | None = None) -> ReaderDec
     d = os.path.join(sd_root, fmt.SD_DIR)
     path = os.path.join(d, "export.json")
     if not os.path.exists(path):
-        if os.path.exists(os.path.join(d, "cards.bin")):
+        if os.path.exists(os.path.join(d, fmt.DECKS_DIR)) or os.path.exists(os.path.join(d, "cards.bin")):
             # Cards without their list: a transfer that did not finish (on Wi-Fi the add-on
             # finishes it). Going on would take the reader's decks off it.
             raise ReaderDecksError(f"The reader has cards but no {fmt.SD_DIR}/export.json (a transfer that did not "

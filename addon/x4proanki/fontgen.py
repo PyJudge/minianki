@@ -139,6 +139,12 @@ def installed_family(candidates: list[str]) -> str | None:
                 None)
 
 
+def default_family() -> str:
+    """The system's default UI font (used when no note type names an installed font)."""
+    ensure_app()
+    return QFontDatabase.systemFont(QFontDatabase.SystemFont.GeneralFont).family()
+
+
 class FontFileError(Exception):
     pass
 
@@ -171,7 +177,7 @@ def write_family(codepoints: set[int], out_root: str, sizes=SIZES, family: str |
     ensure_app()
     if font_file:
         family = family_from_file(font_file)
-    family = family or QFontDatabase.systemFont(QFontDatabase.SystemFont.GeneralFont).family()
+    family = family or default_family()
     used = {cp for cp in codepoints if cp >= 0x20 and not 0xD800 <= cp <= 0xDFFF} | set(range(0x20, 0x7F))
     raw = QRawFont.fromFont(_Style(family, 32, False, False).font)  # the font itself, no fallback
     borrowed = sum(1 for cp in used if cp > 0x20 and not raw.supportsCharacter(cp))
