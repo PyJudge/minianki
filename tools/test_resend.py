@@ -37,7 +37,7 @@ class Setup:
     """A collection with deck T (4 notes) exported to an SD folder."""
 
     def __init__(self, n: int = 4):
-        from anki.collection import Collection
+        from testclock import Collection
 
         self.tmp = tempfile.mkdtemp()
         self.col = Collection(os.path.join(self.tmp, "c.anki2"))
@@ -87,7 +87,7 @@ class Setup:
 
 
 def main() -> int:
-    from anki.collection import Collection  # noqa: F401  (before the scheduler: import order)
+    from testclock import Collection  # noqa: F401  (before the scheduler: import order)
     from anki.scheduler.v3 import CardAnswer
 
     def answer_in_anki(s: Setup, cid: int) -> None:

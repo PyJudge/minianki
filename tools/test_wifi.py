@@ -289,7 +289,7 @@ def loadable(sd: str) -> tuple[str | None, dict, dict]:
 
 
 def main() -> int:
-    from anki.collection import Collection
+    from testclock import Collection
 
     tmp = tempfile.mkdtemp()
     col = Collection(os.path.join(tmp, "c.anki2"))

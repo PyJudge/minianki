@@ -123,7 +123,7 @@ def log_line(export_id: str, seq: int, rating: int, at_ms: int, taken: int, c, r
 
 
 def main() -> int:
-    from anki.collection import Collection
+    from testclock import Collection
     from anki.scheduler.v3 import CardAnswer  # noqa: F401
 
     tmp = tempfile.mkdtemp()

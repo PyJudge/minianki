@@ -56,7 +56,7 @@ def long_text(tag: str, n: int) -> str:
 
 
 def build(tmp: str) -> str:
-    from anki.collection import Collection
+    from testclock import Collection
 
     os.makedirs(tmp, exist_ok=True)
     col = Collection(os.path.join(tmp, "c.anki2"))
@@ -88,7 +88,7 @@ def build(tmp: str) -> str:
 
 
 def build_images(tmp: str) -> str:
-    from anki.collection import Collection
+    from testclock import Collection
     from PyQt6.QtGui import QColor, QImage
 
     os.makedirs(tmp, exist_ok=True)

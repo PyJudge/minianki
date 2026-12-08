@@ -40,7 +40,7 @@ class DeletingReader(Reader):
 
 
 def fresh(n_notes: int = 5):
-    from anki.collection import Collection
+    from testclock import Collection
 
     tmp = tempfile.mkdtemp()
     col = Collection(os.path.join(tmp, "c.anki2"))

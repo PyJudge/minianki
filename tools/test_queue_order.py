@@ -46,7 +46,7 @@ def build(tmp: str, new_mix: int, day_mix: int, actions: str):
     """Collection + export; returns the SD folder and the questions Anki shows."""
     import time
 
-    from anki.collection import Collection
+    from testclock import Collection
     from anki.scheduler_pb2 import CardAnswer
 
     col = Collection(os.path.join(tmp, "c.anki2"))
@@ -112,7 +112,7 @@ def outcome(col) -> tuple:
 
 def merged_on_pc(tmp: str, sd: str) -> tuple:
     """The reader's log merged into the exported collection, as the add-on's Sync does."""
-    from anki.collection import Collection
+    from testclock import Collection
 
     col = Collection(os.path.join(tmp, "exported.anki2"))
     merge_log(col, sd, os.path.join(tmp, "state"))

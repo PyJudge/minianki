@@ -37,7 +37,7 @@ def main() -> int:
         good = want in got
         print(("ok   " if good else "FAIL ") + f"{html!r} -> {got!r}")
         ok &= good
-    from anki.collection import Collection
+    from testclock import Collection
     col = Collection(os.path.join(tempfile.mkdtemp(), "c.anki2"))
     n = col.new_note(col.models.by_name("Cloze"))
     n["Text"] = "The {{c1::deepfake}} is fake."

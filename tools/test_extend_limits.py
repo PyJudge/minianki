@@ -24,7 +24,7 @@ from x4proanki.exporter import export_decks  # noqa: E402
 
 
 def build(tmp: str, new_extra: int, review_extra: int) -> tuple[str, tuple[int, int, int], dict]:
-    from anki.collection import Collection
+    from testclock import Collection
 
     col = Collection(os.path.join(tmp, "c.anki2"))
     did = col.decks.id("Q")

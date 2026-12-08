@@ -44,7 +44,7 @@ def write_export(sd: str, export: dict, logs: dict[str, str] = {}) -> None:
 
 
 def main() -> int:
-    from anki.collection import Collection
+    from testclock import Collection
 
     tmp = tempfile.mkdtemp()
     col = Collection(os.path.join(tmp, "c.anki2"))

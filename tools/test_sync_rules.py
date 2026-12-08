@@ -150,17 +150,17 @@ def main() -> int:
     check(True, "SD card folder without a mark: only the files are checked")
     # The day: the reader counted its last answer on another day than Anki gives that time.
     json.dump({**st, "day": st["day"] - 1}, open(os.path.join(s.sd, "anki", "state.json"), "w"))
-    try:
-        checks.before_sync(s.col, s.sd, s.state)
-        check(False, "another day on the reader did not stop the sync")
-    except checks.StopSync as e:
-        check("time zone" in str(e) and "Nothing was changed" in str(e), "another day on the reader: stops", e)
+    for attempt in ("first", "next"):
+        try:
+            checks.before_sync(s.col, s.sd, s.state)
+            check(False, f"another day on the reader did not stop the {attempt} sync")
+        except checks.ClockProblem as e:
+            check("time zone" in str(e), f"another day on the reader: the {attempt} sync asks", e)
     check(s.col.db.scalar("select count() from revlog") == 0 and os.path.exists(os.path.join(
         s.sd, "anki", "reviews.log")), "nothing merged, the log stays")
-    checks.before_sync(s.col, s.sd, s.state)
-    check(True, "the same answer does not stop the next sync (the reader cannot take its day back)")
+    checks.before_sync(s.col, s.sd, s.state, clock_ok=True)
+    check(True, "merge anyway (clock_ok): goes on")
     zero = {**st, "day": st["day"] - 1, "decks": [{"new": 0, "rev": 0, "mistakes": []}]}
-    os.remove(os.path.join(s.state, "clock-told.txt"))
     json.dump(zero, open(os.path.join(s.sd, "anki", "state.json"), "w"))
     checks.before_sync(s.col, s.sd, s.state)
     check(True, "nothing counted today: the day is not judged")
@@ -185,7 +185,7 @@ def main() -> int:
 
     # 4. The collection rolled back after a merge (a backup restored): the kept log
     # holds reviews Anki no longer has.
-    from anki.collection import Collection
+    from testclock import Collection
 
     def rolled_back() -> tuple[Setup, list[str]]:
         s = Setup()

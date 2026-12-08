@@ -17,8 +17,14 @@ class StopSync(Exception):
     """The sync cannot go on; the message says why and what to do. Nothing was changed."""
 
 
-def before_sync(col, sd_root: str, state_dir: str, firmware: str | None = None) -> None:
-    """`firmware`: the reader's version over Wi-Fi (/api/status "version"); for an SD
+class ClockProblem(StopSync):
+    """The reader's clock looks set to another time zone. The user is asked: set it and
+    merge anyway, or stop (nothing changed)."""
+
+
+def before_sync(col, sd_root: str, state_dir: str, firmware: str | None = None, clock_ok: bool = False) -> None:
+    """`clock_ok`: the user was told the time zone looks wrong and chose to merge anyway.
+    `firmware`: the reader's version over Wi-Fi (/api/status "version"); for an SD
     card folder the version the reader left in state.json ("fw") is used, and
     without one only the files are checked."""
     anki = os.path.join(sd_root, fmt.SD_DIR)
@@ -50,18 +56,17 @@ def before_sync(col, sd_root: str, state_dir: str, firmware: str | None = None) 
         problem = fmt.firmware_problem(firmware)
         if problem:
             raise StopSync(problem)
-    if export and log is not None and state.get("export_id") == export.get("export_id"):
-        problem = clock_problem(col, state_dir, export["export_id"], state, log)
+    if not clock_ok and export and log is not None and state.get("export_id") == export.get("export_id"):
+        problem = clock_problem(col, state, log)
         if problem:
-            raise StopSync(problem)
+            raise ClockProblem(problem)
 
 
-def clock_problem(col, state_dir: str, export_id: str, state: dict, log) -> str | None:
+def clock_problem(col, state: dict, log) -> str | None:
     """The reader counts its days in another time zone than this computer: the day it
     gave its last answer (state.json "day", when it counted cards that day) is not the
     day Anki gives that answer's time. Nothing is said when the reader studied nothing
-    today (no way to tell), nor twice about the same answer (the reader cannot take
-    the day back, so after the time zone is set the same sync must go through)."""
+    today (no way to tell)."""
     if not any(d.get("new") or d.get("rev") for d in state.get("decks", [])) or not log.answers:
         return None
     last = max(e.answered_ms for e in log.answers) // 1000
@@ -69,17 +74,6 @@ def clock_problem(col, state_dir: str, export_id: str, state: dict, log) -> str 
     day = col.sched.today - (col.sched.day_cutoff - 1 - last) // 86400
     if day == state.get("day"):
         return None
-    told = os.path.join(state_dir, "clock-told.txt")
-    key = f"{export_id}:{last}"
-    try:
-        with open(told, encoding="utf-8") as f:
-            if f.read().strip() == key:
-                return None
-    except OSError:
-        pass
-    os.makedirs(state_dir, exist_ok=True)
-    with open(told, "w", encoding="utf-8") as f:
-        f.write(key)
     return ("The reader's clock is not in this computer's time zone: it counted its last answer on another day "
             "than Anki does, so daily limits and today's counts would not match. On the reader, set the time "
-            "zone in Settings > System > Clock, then sync again. Nothing was changed.")
+            "zone in Settings > System > Clock.")

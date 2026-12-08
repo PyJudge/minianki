@@ -33,7 +33,7 @@ def check(cond, msg):
 
 
 def main() -> int:
-    from anki.collection import Collection
+    from testclock import Collection
     from PyQt6.QtGui import QColor, QGuiApplication, QImage
 
     app = QGuiApplication.instance() or QGuiApplication([])  # noqa: F841

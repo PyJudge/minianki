@@ -377,7 +377,16 @@ if mw is not None:
         """Main thread: the checks, which decks are on the reader, the window, then merge, write, send."""
         try:
             restore_interrupted(root)
-            checks.before_sync(mw.col, root, _state_dir(), firmware)
+            try:
+                checks.before_sync(mw.col, root, _state_dir(), firmware)
+            except checks.ClockProblem as e:
+                # The reader cannot take its day back, so after its time zone is set the same
+                # answers still look off: the user says whether to merge them anyway.
+                if not askUser(f"{e}\n\nThe reviews keep their real times in Anki; only the reader's "
+                               "today counts were off.\n\nMerge now? (Yes: the time zone is set, or merge "
+                               "anyway. No: stop, nothing is changed.)", defaultno=True):
+                    return
+                checks.before_sync(mw.col, root, _state_dir(), firmware, clock_ok=True)
             rd = readerdecks.read(mw.col, root, _chosen_before())
             n = pending_count(mw.col, root, _state_dir(), any_collection=True) if rd.other_collection else 0
             if dev is None and "fw" not in (readerstate.read_json(os.path.join(root, fmt.SD_DIR, "state.json")) or {}):

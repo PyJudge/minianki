@@ -43,6 +43,7 @@ labels: list[str] = []
 infos: list[str] = []
 warnings: list[str] = []
 asked: list[str] = []
+answers: list[bool] = []  # askUser answers in turn; True when empty
 
 
 def check(cond, msg):
@@ -131,7 +132,7 @@ def install_fake_aqt():
     qt.QTimer.start = qt.QTimer.stop = lambda self, *a: None
     qt.qconnect = lambda signal, fn: None
     utils = types.ModuleType("aqt.utils")
-    utils.askUser = lambda *a, **k: asked.append(a[0] if a else "") or True
+    utils.askUser = lambda *a, **k: asked.append(a[0] if a else "") or (answers.pop(0) if answers else True)
     utils.showInfo = infos.append
     utils.showWarning = warnings.append
     utils.tooltip = lambda *a, **k: None
@@ -159,7 +160,7 @@ def main() -> int:
     global mw
     import json
     import shutil
-    from anki.collection import Collection
+    from testclock import Collection
 
     tmp = tempfile.mkdtemp()
     col = Collection(os.path.join(tmp, "c.anki2"))
@@ -369,19 +370,25 @@ def main() -> int:
     FakeReader.version = test_merge.FIRMWARE
 
     # 11. The reader counts its last answer on another day than Anki (its time zone is
-    # off): stops once, says to set the time zone; the next sync goes through.
+    # off): asks; "No" changes nothing, "Yes" merges (the reader cannot take its day back,
+    # so after the time zone is set the same answers still look off).
     state_path = os.path.join(sd, "anki", "state.json")
     st = json.load(open(state_path))
     st["day"] += 1
     json.dump(st, open(state_path, "w"))
     before = reader_files()
+    asked.clear()
+    answers[:] = [False]
     sync([])
-    check(len(warnings) == 1 and "time zone" in warnings[0] and "Settings > System > Clock" in warnings[0],
-          f"time zone: {warnings}")
-    check(reader_files() == before and col.db.scalar("select count() from revlog") == revs,
-          "time zone: nothing changed")
+    check(any("time zone" in a and "Settings > System > Clock" in a and "Merge now?" in a for a in asked),
+          f"time zone: asks {asked}")
+    check(not warnings and reader_files() == before and col.db.scalar("select count() from revlog") == revs,
+          f"time zone, No: nothing changed {warnings}")
+    asked.clear()
+    answers[:] = [True]
     sync([])
-    check(not warnings and "Added 1 reviews" in (infos or [""])[0], f"the next sync goes through: {warnings} {infos[:1]}")
+    check(any("time zone" in a for a in asked), f"asked again on the next sync: {asked}")
+    check(not warnings and "Added 1 reviews" in (infos or [""])[0], f"Yes: merges {warnings} {infos[:1]}")
     check("today's study counts" in infos[0], f"and the reader's counts are set right: {infos[:1]}")
 
     # 12. The collection lost reviews that were merged (a backup restored): the add-on

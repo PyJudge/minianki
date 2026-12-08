@@ -35,7 +35,7 @@ def check(cond: bool, msg: str, seen) -> None:
 
 def build(tmp: str) -> tuple[str, list[str]]:
     """P (2 cards) with P::C1 (3) and P::C2 (2), Z (2), E with only E::S (2)."""
-    from anki.collection import Collection
+    from testclock import Collection
 
     col = Collection(os.path.join(tmp, "c.anki2"))
     m = col.models.by_name("Basic")

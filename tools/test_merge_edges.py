@@ -36,7 +36,7 @@ def check(cond, msg):
 
 
 def main() -> int:
-    from anki.collection import Collection
+    from testclock import Collection
 
     tmp = tempfile.mkdtemp()
     col = Collection(os.path.join(tmp, "c.anki2"))
@@ -177,7 +177,7 @@ def main() -> int:
 
     # The same reader synced from another profile (no snapshot there, none of its
     # cards): refused, the log kept for the right profile.
-    from anki.collection import Collection
+    from testclock import Collection
     other = Collection(os.path.join(tmp, "other.anki2"))
     rep6 = export_decks(col, [did], sd, state)
     os.remove(os.path.join(state, "states", rep6.export_id + ".json"))

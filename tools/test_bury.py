@@ -57,7 +57,7 @@ CASES = {
 def build(tmp: str, case: str) -> tuple[str, object]:
     import time
 
-    from anki.collection import Collection
+    from testclock import Collection
 
     (bury_new, bury_rev, bury_day), notes = CASES[case]
     col = Collection(os.path.join(tmp, "c.anki2"))
@@ -99,7 +99,7 @@ def anki_after(tmp: str, col, answered: list[int]) -> tuple[tuple[int, int, int]
     """Anki: the cards the reader answered first (Good), then the deck is left and
     opened again (the collection reopened: the study queue is built again, as on the
     reader); the deck list's counts then and the cards the rest of the session shows."""
-    from anki.collection import Collection
+    from testclock import Collection
     from anki.scheduler_pb2 import CardAnswer
 
     def good(card) -> None:
@@ -243,7 +243,7 @@ def parent_limit() -> bool:
     first) and e (e1, e2 due later). Anki takes d1, d3, e1."""
     import time
 
-    from anki.collection import Collection
+    from testclock import Collection
     from anki.scheduler_pb2 import CardAnswer
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -302,7 +302,7 @@ def unbury_next_day() -> bool:
     import json
     import time
 
-    from anki.collection import Collection
+    from testclock import Collection
 
     with tempfile.TemporaryDirectory() as tmp:
         # A collection ten days old: its day numbers (and the export's day) stay positive.

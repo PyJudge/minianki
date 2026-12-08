@@ -35,7 +35,7 @@ def check(cond: bool, msg: str, seen) -> None:
 
 def build(tmp: str) -> str:
     """Eight new cards n0..n7; in Anki n0 studied (Easy) and n1 missed then studied (Again, Easy)."""
-    from anki.collection import Collection
+    from testclock import Collection
     from anki.scheduler_pb2 import CardAnswer
 
     col = Collection(os.path.join(tmp, "c.anki2"))

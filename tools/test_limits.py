@@ -103,7 +103,7 @@ def reader_counts(sd: str, names: list[str]) -> dict[str, tuple[int, int, int]]:
 
 
 def main() -> int:
-    from anki.collection import Collection
+    from testclock import Collection
 
     ok = True
     for ignore, all_parents in ((False, False), (True, False), (False, True), (True, True)):
