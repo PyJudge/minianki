@@ -95,7 +95,8 @@ def main() -> int:
 
     # 1a. An answer is in the log, the power went before cards.bin was written.
     reader = Reader(sd)
-    reader.answer(single[0], 3, int(time.time() * 1000))  # logs it; this stand-in never writes cards.bin
+    reader.save_cards = False  # the power goes after the log line, before cards.bin
+    reader.answer(single[0], 3, int(time.time() * 1000))
     reader.write()
     want = reader.cards[single[0]]
     check(reader_cards(sd)[single[0]].reps == 0 and want.reps == 1, "the log has an answer that cards.bin does not")
