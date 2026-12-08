@@ -33,7 +33,7 @@ import urllib.request
 from . import fmt, fontgen, readerstate
 
 DEFAULT_HOST = "crosspoint.local"
-MANIFEST = "wifi-manifest.json"  # in the staging folder, beside the SD files: the files sent, with their hashes
+MANIFEST = fmt.WIFI_MANIFEST  # in the staging folder, beside the SD files: the files sent, with their hashes
 RETRIES = 3  # more tries of a request the network dropped, 2, 4 and 6 s apart
 
 
@@ -95,12 +95,17 @@ class Device:
         raise AssertionError("unreachable")
 
     def again(self, attempt: int) -> None:
-        """Before another try: says so, and stops when the user cancelled meanwhile."""
-        if self.cancelled is not None and self.cancelled():
-            raise fmt.Cancelled()
-        if self.notify is not None:
+        """Before another try: says so, waits, and stops as soon as the user cancels."""
+        if self.notify is not None and not (self.cancelled is not None and self.cancelled()):
             self.notify(f"The reader does not answer: trying again ({attempt + 1} of {self.retries})...")
-        time.sleep(self.wait * (attempt + 1))
+        until = time.time() + self.wait * (attempt + 1)
+        while True:
+            if self.cancelled is not None and self.cancelled():
+                raise fmt.Cancelled()
+            left = until - time.time()
+            if left <= 0:
+                return
+            time.sleep(min(left, 0.2))
 
     def _once(self, method: str, path: str, query: dict | None, body: bytes | None, ctype: str | None) -> bytes:
         url = "http://" + self._resolved() + path + ("?" + urllib.parse.urlencode(query) if query else "")
@@ -441,34 +446,38 @@ def _drop_unsent(root: str, manifest: dict) -> None:
     export is taken for the reader's: those decks are made again. Images stay (an image
     never changes under one name), and what was already sent of them is not sent again."""
     local = _local_files(root)
-    for sd, path in local.items():
-        if not sd.endswith(IMAGE_TYPES) and manifest.get(sd) != _sha1(path):
-            os.remove(path)
-            manifest.pop(sd, None)
-    for sd in [sd for sd in manifest if sd.startswith("/") and sd not in local]:
-        del manifest[sd]
+    unsent = [sd for sd, path in local.items() if not sd.endswith(IMAGE_TYPES) and manifest.get(sd) != _sha1(path)]
+    for sd in unsent + [sd for sd in manifest if sd.startswith("/") and sd not in local]:
+        manifest.pop(sd, None)
     manifest.pop(FONT, None)  # a font made after this replaces the reader's whole
+    _save_manifest(root, manifest)  # the list first: it never names a file this folder has lost (see pull)
+    for sd in unsent:
+        os.remove(local[sd])
 
 
-def pull(dev: Device, root: str, progress=lambda _t: None) -> None:
+def pull(dev: Device, root: str, progress=lambda _t: None, cancelled=lambda: False) -> None:
     """Makes the staging folder's /anki match the reader's for what the add-on reads:
     export.json, state.json and reviews.log (and the logs miniAnki 1.0.x left there).
-    The reader's cards are not read: this computer keeps their state (readerstate)."""
+    The reader's cards are not read: this computer keeps their state (readerstate).
+    `cancelled()`: asked at the start, between files and before a request is tried again
+    (fmt.Cancelled is raised; the next pull reads everything again)."""
     progress("Listing the reader's Anki folder...")
-    dev.notify = progress  # a request tried again says so
+    dev.notify, dev.cancelled = progress, cancelled  # a request tried again says so
     try:
-        _pull(dev, root, progress)
+        _pull(dev, root, progress, cancelled)
     finally:
-        dev.notify = None
+        dev.notify = dev.cancelled = None
 
 
-def _pull(dev: Device, root: str, progress) -> None:
+def _pull(dev: Device, root: str, progress, cancelled) -> None:
+    if cancelled():  # before anything is asked of the reader, and between its files below
+        raise fmt.Cancelled()
     os.makedirs(root, exist_ok=True)
     local_dir = os.path.join(root, fmt.SD_DIR)
     remote = dev.listdir(ANKI)
     if remote is None:  # nothing on the reader yet (or the card was wiped): start clean
-        _forget_export(root)
         _save_manifest(root, {})
+        _forget_export(root)
         return
     files = {n for n, it in remote.items() if not it.get("isDirectory")}
     if remote and not any(n in remote for n in readerstate.OURS):
@@ -496,18 +505,24 @@ def _pull(dev: Device, root: str, progress) -> None:
         # before its files changed, sent last) and says which export was on its way.
         # It cannot study then, so it has nothing new but its log: this export is kept
         # and the next push sends the rest.
-        sending = export_id(dev.download(SENDING)) if "sending.json" in files else None
+        marker = dev.download(SENDING) if "sending.json" in files else None
+        sending = export_id(marker)
         same_export = here is not None and sending is not None and sending == export_id(here)
         if same_export:
             return  # nothing to read: what the reader still has of its old export was merged before
     if not same_export:
+        # From here to the list being saved below nothing is asked of the reader, and the
+        # list of sent files is saved before files leave this folder: a read that stops
+        # (Esc, the Wi-Fi) must never leave a list naming files this folder no longer has,
+        # or the next push would take them for dropped and delete them on the reader.
         if there is not None and export_id(there) is not None and export_id(there) == manifest.get(ON_READER):
             _drop_unsent(root, manifest)
         else:
             # Exported from elsewhere (another computer, a card reader), or nothing whole
             # there: this folder's decks, font and launcher were another export's.
-            _forget_export(root)
             manifest = {}
+            _save_manifest(root, manifest)
+            _forget_export(root)
         os.makedirs(local_dir, exist_ok=True)
         if there is not None:
             with open(local_export, "wb") as f:
@@ -516,9 +531,26 @@ def _pull(dev: Device, root: str, progress) -> None:
         elif os.path.exists(local_export):
             os.remove(local_export)
         manifest[ON_READER] = export_id(there)
+        if there is None and any(n in remote for n in ("sending.json", fmt.DECKS_DIR, "cards.bin")):
+            # Deck files or a marker without export.json: a send from another computer (or
+            # from this one, its list lost) that did not finish. The marker is left here so
+            # that the sync says so and asks, as for an SD card folder (readerdecks.read).
+            with open(os.path.join(local_dir, "sending.json"), "wb") as f:
+                f.write(marker or b"{}")
+        _save_manifest(root, manifest)
     os.makedirs(local_dir, exist_ok=True)
     legacy = [n for n in files if n.startswith(("reviews.merged-", "reviews.discarded-")) and n.endswith(".log")]
+    try:
+        old_layout = there is not None and json.loads(there).get("version", 0) < fmt.FORMAT_VERSION
+    except (ValueError, AttributeError):
+        old_layout = False
+    if old_layout and "cards.bin" in files:
+        # A reader left by miniAnki 1.0.x: its one cards.bin tells each card's note, deck and
+        # flag, which a 1.0.0 snapshot on this computer does not hold (readerstate.from_legacy).
+        legacy.append("cards.bin")
     for name in [n for n in READER_FILES if n in files] + legacy:
+        if cancelled():
+            raise fmt.Cancelled()
         progress(f"Downloading {name}...")
         data = dev.download(f"{ANKI}/{name}")
         with open(os.path.join(local_dir, name), "wb") as f:
@@ -681,7 +713,8 @@ def _push(dev: Device, root: str, manifest: dict, uploader: Uploader, progress, 
     if new_export:
         # Whatever else the reader has under /anki is an older export's (also files this
         # computer has no list of): removed before the new export.json makes it loadable.
-        tops = {sd[len(ANKI) + 1:].split("/")[0] for sd in want if sd.startswith(ANKI + "/")} | {"sending.json"}
+        tops = {sd[len(ANKI) + 1:].split("/")[0] for sd in want if sd.startswith(ANKI + "/")} | {
+            "sending.json", fmt.FIRMWARE_FILE}  # the reader's own note of its firmware stays
         _keep_only(dev, ANKI, tops)
         decks = f"{ANKI}/{fmt.DECKS_DIR}"
         if fmt.DECKS_DIR in tops:

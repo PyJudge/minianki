@@ -132,9 +132,10 @@ def read(col, sd_root: str, chosen_before: list[int] | None = None) -> ReaderDec
     d = os.path.join(sd_root, fmt.SD_DIR)
     path = os.path.join(d, "export.json")
     if not os.path.exists(path):
-        if os.path.exists(os.path.join(d, fmt.DECKS_DIR)) or os.path.exists(os.path.join(d, "cards.bin")):
-            # Cards without their list: a transfer that did not finish (on Wi-Fi the add-on
-            # finishes it). Going on would take the reader's decks off it.
+        if any(os.path.exists(os.path.join(d, name)) for name in (fmt.DECKS_DIR, "cards.bin", "sending.json")):
+            # Cards without their list, or the marker of a send: a transfer that did not finish
+            # (the computer that sent it finishes it over Wi-Fi; wifi.pull leaves the marker
+            # here for another computer's). Going on would take the reader's decks off it.
             e = ReaderDecksError(f"The reader has cards but no {fmt.SD_DIR}/export.json (a transfer that did not "
                                  "finish?). Sync over Wi-Fi from the computer that sent them, or put a backup "
                                  f"back with Tools > {fmt.MENU_NAME}: Restore the reader from a backup...")

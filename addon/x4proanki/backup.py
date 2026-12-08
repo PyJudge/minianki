@@ -49,7 +49,7 @@ def _files(root: str) -> list[str]:
     for part in _PARTS:
         for dirpath, _dirs, names in os.walk(os.path.join(root, part)):
             out += [os.path.relpath(os.path.join(dirpath, n), root) for n in names
-                    if not n.startswith("reviews") and not n.endswith((".new", ".tmp"))]
+                    if not n.startswith("reviews") and not n.endswith((".new", ".tmp")) and n != fmt.FIRMWARE_FILE]
     return out
 
 

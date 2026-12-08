@@ -310,8 +310,11 @@ def main() -> int:
     check(slowest_main < 0.3, f"longest main-thread callback {slowest_main:.2f} s")
     steps = [line for lab in labels for line in lab.splitlines()]
     for want in ("✓ Connected to the X4 Pro", "✓ Got the X4 Pro's reviews", "✓ Converted 3 cards",
-                 "Converting the cards", "Sending to the X4 Pro"):
+                 "Converting the cards", "Sending to the X4 Pro", "Getting the X4 Pro's reviews... (Esc cancels)"):
         check(any(s.startswith(want) for s in steps), f"progress shows '{want}'")
+    check(any("miniAnki > Menu > Connect to computer > Join a Network" in s for s in steps)
+          and not any("Anki > Menu" in s.replace("miniAnki > Menu", "") for s in steps),
+          "the way to the reader's Wi-Fi is named as the reader shows it (miniAnki > Menu)")
 
     # 2. The reader studies two W cards; W is renamed in Anki and the add-on's
     # record of the export is lost. Sync with nothing checked keeps W on the reader.
@@ -584,6 +587,24 @@ def main() -> int:
               f"Esc at '{step}': the summary says it was cancelled {warnings} {infos[:1]}")
         check(reader_files() == before and export()["export_id"] == eid, f"Esc at '{step}': the reader is as it was")
         check(any("(Esc cancels)" in lab for lab in labels), "the step says Esc cancels")
+        check("No new reviews" in infos[0] and "reviews are in Anki" not in infos[0],
+              f"nothing was merged: the summary does not say reviews are in Anki {infos[:1]}")
+    reader = Reader(sd, export()["export_id"])
+    reader.seq = 450
+    reader.answer(cids[2], 3, int(time.time() * 1000) + 45000)
+    reader.write()
+    Progress.cancel_at = "Sending to the"
+    sync([])
+    Progress.cancel_at = None
+    check(not warnings and "Added 1 reviews" in infos[0] and "The reviews are in Anki, but the X4 Pro was not updated "
+          "(cancelled)" in infos[0] and "not counted twice" in infos[0],
+          f"Esc after reviews were merged: the summary says they are in Anki {warnings} {infos[:1]}")
+    Progress.cancel_at = "Getting the"
+    before = reader_files()
+    sync([])
+    Progress.cancel_at = None
+    check(warnings == ["Cancelled. Nothing was changed."] and reader_files() == before,
+          f"Esc while the reader's reviews are read: cancelled {warnings}")
     sync([])
     check(not warnings and "Exported again because" in infos[0] and export()["export_id"] != eid,
           f"the next sync sends the edit: {warnings} {infos[:1]}")
@@ -658,6 +679,85 @@ def main() -> int:
           and sorted(os.listdir(os.path.join(card, "anki"))) == ["decks", "export.json", "state.json"],
           f"Yes: the decks are written anew {warnings} {infos[:1]}")
     addon._pick_target = lambda *a: "wifi"
+
+    # 20. Restore to an SD card folder checks the firmware the reader left on the card, as
+    # a sync does (its firmware.txt, else the mark in its state.json).
+    open(os.path.join(card, "anki", "firmware.txt"), "w").write("2.1.0-minianki1.0.1-abc")
+    addon._pick_target = lambda *a: card
+    before = sorted(os.listdir(os.path.join(card, "anki")))
+    shown_backups = len(picked)
+    restore()
+    check(len(warnings) == 1 and "firmware 1.0.1" in warnings[0] and len(picked) == shown_backups
+          and sorted(os.listdir(os.path.join(card, "anki"))) == before, f"SD restore onto an older firmware's card: stops {warnings}")
+    open(os.path.join(card, "anki", "firmware.txt"), "w").write(test_merge.FIRMWARE)
+    restore()
+    check(not warnings and infos and "written to the SD card" in infos[0], f"with this firmware it goes on: {warnings} {infos[:1]}")
+
+    # 21. keep_reader_backups 0: the Restore texts do not say that backups are made.
+    said: list[str] = []
+    addon._pick_target = lambda title, what: said.append(what) or "wifi"
+    mw.config.update(keep_reader_backups=0, device="x4")  # no backup of an X4 was ever made
+    restore()
+    check("keep_reader_backups is 0" in said[-1] and "keeps one" not in said[-1], f"the Restore box says none are made: {said[-1]}")
+    check(len(warnings) == 1 and "keep_reader_backups is 0" in warnings[0] and "makes one" not in warnings[0],
+          f"and so does the 'no backup' message: {warnings}")
+    del mw.config["keep_reader_backups"]
+    restore()
+    check("keeps one from before each sync" in said[-1] and "makes one before each sync" in warnings[0],
+          "by default they say a backup is made before each sync")
+    mw.config["device"] = "x4pro"
+    addon._pick_target = lambda *a: "wifi"
+
+    # 21b. The reader logged an answer and lost power before it wrote the card; the sync
+    # comes before the reader repaired its file: the deck is sent again from Anki.
+    sync([])
+    reader = Reader(sd, export()["export_id"])
+    reader.seq = 650
+    reader.save_cards = False
+    reader.answer(cids[1], 3, int(time.time() * 1000) + 65000)
+    reader.write()
+    eid = export()["export_id"]
+    sync([])
+    check(not warnings and "Added 1 reviews" in infos[0] and "did not save its last change" in infos[0]
+          and export()["export_id"] != eid, f"a card file behind the reader's log: its deck is sent again {warnings} {infos[:1]}")
+    sent_card = test_merge.reader_cards(sd)[cids[1]]
+    check(sent_card.reps == col.get_card(cids[1]).reps,
+          f"and the reader's card is Anki's again ({sent_card.reps}, {col.get_card(cids[1]).reps})")
+
+    # 22. A reader left by another computer's Wi-Fi send that did not finish (its marker, deck
+    # files, no export.json), synced over Wi-Fi here: said and asked, as for an SD card folder.
+    sync([])
+    eid = export()["export_id"]
+    os.remove(os.path.join(sd, "anki", "export.json"))
+    open(os.path.join(sd, "anki", "sending.json"), "w").write('{"export_id": "0123456789abcdef"}')
+    before, windows = reader_files(), len(shown)
+    asked.clear()
+    answers[:] = [False]
+    sync([], quiet=True)
+    check(any("did not finish" in a and "Write them anew?" in a for a in asked) and not warnings and not infos
+          and len(shown) == windows and reader_files() == before,
+          f"another computer's unfinished send over Wi-Fi: asked before anything is written {asked} {warnings}")
+    answers[:] = [True]
+    sync([did])
+    check(not warnings and infos and export()["export_id"] != eid
+          and "sending.json" not in os.listdir(os.path.join(sd, "anki")), f"Yes: the decks are sent anew {warnings} {infos[:1]}")
+
+    # 23. A reader with another collection's decks whose day is not this collection's: the
+    # question is about the other collection, not about the reader's clock.
+    reader = Reader(sd, export()["export_id"])
+    reader.seq = 700
+    reader.answer(cids[0], 3, int(time.time() * 1000) + 70000)
+    reader.write()
+    state_path = os.path.join(sd, "anki", "state.json")
+    st = json.load(open(state_path))
+    json.dump({**st, "day": st["day"] + 10}, open(state_path, "w"))
+    ex = export()
+    json.dump({**ex, "collection": "another-collection"}, open(os.path.join(sd, "anki", "export.json"), "w"))
+    asked.clear()
+    answers[:] = [False]
+    sync([], quiet=True)
+    check(len(asked) == 1 and "another Anki collection" in asked[0] and "time zone" not in asked[0] and not warnings,
+          f"another collection's reader: asked about the collection only {asked} {warnings}")
     srv.shutdown()
     col.close()
     print("PASS" if ok else "FAILED")

@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_merge import FIRMWARE, Reader  # noqa: E402
-from x4proanki import fmt, wifi  # noqa: E402
+from x4proanki import fmt, readerdecks, wifi  # noqa: E402
 from x4proanki.exporter import PendingReviewsError, compare, export_decks, export_needed, finish_sync  # noqa: E402
 from x4proanki.merger import merge_log  # noqa: E402
 
@@ -546,6 +546,15 @@ def main() -> int:
         check(False, "a cancelled send to a vanished reader went on")
     except fmt.Cancelled:
         check(time.time() - t < 2, "cancelled while the reader does not answer: no more tries")
+    # Esc while the add-on waits before another try: it stops then, without one more request.
+    slow = wifi.Device(f"127.0.0.1:{srv.server_port}", wait=3, ws_port=ws_port)
+    requests, t = FakeReader.requests, time.time()
+    try:
+        wifi.pull(slow, staging, cancelled=lambda: time.time() - t > 0.5)
+        check(False, "a cancelled read from a vanished reader went on")
+    except fmt.Cancelled:
+        check(time.time() - t < 1.5 and FakeReader.requests == requests + 1,
+              f"cancelled during the wait: stopped at once ({time.time() - t:.1f} s, {FakeReader.requests - requests} requests)")
     FakeReader.dead = False
     FakeReader.drop_once = {"text.bin"}
     first, FakeReader.uploads = set(FakeReader.uploads) - {"/anki/sending.json"}, []
@@ -590,6 +599,23 @@ def main() -> int:
     check(sent == 0 and FakeReader.uploads == [], f"SD-card export kept over Wi-Fi: nothing sent ({FakeReader.uploads})")
     check((loadable(sd), open(os.path.join(sd, "Anki.x3anki"), "rb").read()) == before,
           "the reader's decks, font and launcher stay those of its export")
+    # The same again, but reading from the reader stops (Esc, or the Wi-Fi drops) after this
+    # computer's copy of the old export was dropped: the next sync must not take the list
+    # of the files it sent before for the reader's, and delete them there.
+    n = col.new_note(col.models.by_name("Basic"))
+    n["Front"], n["Back"] = "one more", "x"
+    col.add_note(n, did)
+    export_decks(col, roots, sd, state)
+    before, asked = loadable(sd), []
+    try:
+        wifi.pull(dev, staging, cancelled=lambda: asked.append(1) or len(asked) > 1)
+        check(False, "a cancelled read went on")
+    except fmt.Cancelled:
+        pass
+    res, ch, exp, sent = sync(expect_reasons=False)
+    check(loadable(sd) == before and all(os.path.isfile(os.path.join(sd, "anki", "decks", str(d), "cards.bin"))
+                                         for d in (did, vid, sub)),
+          f"a read that stopped half-way: the reader keeps its decks ({sorted(tree(sd, 'anki'))})")
     # A later change then goes out whole: this computer's copy has none of that export's files.
     note = col.get_card(cids[3]).note()
     note["Back"] = "after the card export"
@@ -607,6 +633,11 @@ def main() -> int:
     json.dump({"export_id": "0123456789abcdef"}, open(os.path.join(sd, "anki", "sending.json"), "w"))
     wifi.pull(dev, staging)
     check(not os.path.exists(os.path.join(staging, "anki", "export.json")), "another computer's send is not finished here")
+    try:  # and the sync is told, so that it asks before the decks are written anew (as for an SD card folder)
+        readerdecks.read(col, staging)
+        check(False, "another computer's unfinished send was read as a reader without decks")
+    except readerdecks.ReaderDecksError as e:
+        check(e.unfinished and "did not finish" in str(e), f"another computer's unfinished send is told: {e}")
     ch = compare(col, staging, state, roots, [])
     check(ch.full, f"the reader counts as empty: {ch.reasons}")
     exp = export_decks(col, roots, staging, state, changes=ch)
@@ -626,6 +657,10 @@ def main() -> int:
     os.makedirs(os.path.join(anki, "media"))
     for name in ("cards.bin", "text.bin", "media/a.png", "media/a.pxc", "reviews.merged-feedfacefeedface-3.log"):
         open(os.path.join(anki, name), "w").write("old")
+    wifi.pull(dev, staging)
+    check(open(os.path.join(staging, "anki", "cards.bin")).read() == "old" and
+          not os.path.exists(os.path.join(staging, "anki", "text.bin")),
+          "a 1.0.x reader: its cards.bin is read too (the cards' notes, decks and flags), not its text")
     res, ch, exp, sent = sync(expect_reasons=True)
     check(ch.full and ch.reasons == ["the reader's export is in an older format"], f"1.0.x reader: {ch.reasons}")
     check(sorted(os.listdir(anki)) == ["decks", "export.json", "state.json"],

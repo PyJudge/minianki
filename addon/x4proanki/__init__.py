@@ -56,7 +56,7 @@ if mw is not None:
         return fmt.device_label(_device())
 
     def _join() -> str:
-        return f"on the {_dev()}: Anki > Menu > Connect to computer > Join a Network"
+        return f"on the {_dev()}: miniAnki > Menu > Connect to computer > Join a Network"
 
     def _mismatch(found: str, sd_card: bool) -> str:
         """Message when the reader is another model than the Device setting."""
@@ -114,7 +114,7 @@ if mw is not None:
             usb = f"the {dev} connected as a USB drive or " if usb_drive else ""
             text.setText(f"{what.replace('{dev}', dev)}\n\n"
                          f"Wi-Fi: the add-on finds the {dev} on your network once you turn it on (on the {dev}: "
-                         "Anki > Menu > Connect to computer > Join a Network), before or after this.\n"
+                         "miniAnki > Menu > Connect to computer > Join a Network), before or after this.\n"
                          f"SD card folder: pick the top folder of its SD card, with {usb}the card in a card reader.")
 
         describe()
@@ -334,13 +334,17 @@ if mw is not None:
 
     def _pull_step(dev: Device, root: str, done) -> None:
         def failed(e: Exception) -> None:
-            showWarning(f"Could not read from the {_dev()}: {e}")
+            if isinstance(e, fmt.Cancelled):
+                showWarning("Cancelled. Nothing was changed.")
+            else:
+                showWarning(f"Could not read from the {_dev()}: {e}")
 
         def pulled(_r) -> None:
             _did(f"Got the {_dev()}'s reviews")
             done()
 
-        _step(f"Getting the {_dev()}'s reviews...", lambda progress: pull(dev, root, progress=progress), pulled, failed)
+        _step(f"Getting the {_dev()}'s reviews... (Esc cancels)",
+              lambda progress: pull(dev, root, progress=progress, cancelled=progress.cancelled), pulled, failed)
 
     def _keep(name: str, default: int) -> int:
         """How many of something to keep (config keep_logs, keep_backups, keep_reader_backups)."""
@@ -435,7 +439,7 @@ if mw is not None:
                     return
                 rd = readerdecks.ReaderDecks()
             n = pending_count(mw.col, root, _state_dir(), any_collection=True) if rd.other_collection else 0
-            if dev is None and "fw" not in (readerstate.read_json(os.path.join(root, fmt.SD_DIR, "state.json")) or {}):
+            if dev is None and checks.card_firmware(root) is None:
                 # No version left on the card (a reader that has not opened these decks yet).
                 _extra.append(f"The {_dev()} needs miniAnki firmware {fmt.addon_version()} to open these decks.")
         except checks.StopSync as e:
@@ -496,8 +500,10 @@ if mw is not None:
 
     def _merge(dev: Device | None, root: str, rd, readd: list[str]) -> None:
         def merge_and_compare(_progress):
+            # Over Wi-Fi the reader's own card file is asked for only to check its last change.
+            cards = (lambda did: dev.download(f"/{fmt.SD_DIR}/{fmt.DECKS_DIR}/{did}/cards.bin")) if dev else None
             rep = merge_log(mw.col, root, _state_dir(), before_write=_backup_collection, readd=readd,
-                            keep_logs=_keep("keep_logs", readerstate.KEEP_LOGS))
+                            keep_logs=_keep("keep_logs", readerstate.KEEP_LOGS), reader_cards=cards)
             try:  # off the main thread too: it reads every card of the reader's decks and hashes their images
                 changes = compare(mw.col, root, _state_dir(), rd.roots, rd.excluded, device=_device())
             except Exception as e:  # noqa: BLE001 — cannot tell: make the export again
@@ -533,9 +539,9 @@ if mw is not None:
                 showWarning(f"Sending stopped: {_why(e)}\n\nSync again to finish sending: files already sent are "
                             "not sent again.")
                 return
-            rep.notes.append(f"The reviews are in Anki, but the {_dev()} was not updated ({_why(e)}). Sync again "
-                             "over Wi-Fi: it goes on from the last file sent, and reviews already added are not "
-                             "counted twice.")
+            rep.notes.append(_not_updated(rep, f"the {_dev()} was", e, "Sync again over Wi-Fi: it goes on from the "
+                                          "last file sent" + (", and reviews already added are not counted twice."
+                                                              if _merged(rep) else ".")))
             _done_summary(rep, None, None, rd, None)
 
         _step(f"Sending to the {_dev()}... (Esc cancels)",
@@ -549,8 +555,7 @@ if mw is not None:
             if rep is None:
                 showWarning(_export_error(e))
                 return
-            rep.notes.append(f"The reviews are in Anki, but the decks on the {_dev()} were not updated ({_why(e)}). "
-                             "Sync again to update them.")
+            rep.notes.append(_not_updated(rep, f"the decks on the {_dev()} were", e, "Sync again to update them."))
             _done_summary(rep, None, None, rd, None)
 
         def work(progress):
@@ -569,11 +574,21 @@ if mw is not None:
         _step(f"Converting the cards for the {_dev()} (text, images, font)... (Esc cancels)", work, written,
               write_failed)
 
+    def _merged(rep) -> bool:
+        """The sync added something from the reader to Anki."""
+        return bool(rep.reviews or rep.notes_deleted or rep.flags)
+
+    def _not_updated(rep, what: str, e: Exception, then: str) -> str:
+        """The summary's note that the reader was not updated; it says the reviews are safe
+        only when some were merged."""
+        text = ("The reviews are in Anki, but " if _merged(rep) else "") + f"{what} not updated ({_why(e)}). {then}"
+        return text[0].upper() + text[1:]
+
     def _done_summary(rep, exp, sent: int | None, rd, why: list[str] | None) -> None:
         """`why`: the reasons the decks were exported again; [] with no export = kept as
         they were; None when the sync stopped before the reader was updated."""
         lines = []
-        if rep is not None and (rep.reviews or rep.notes_deleted or rep.flags):
+        if rep is not None and _merged(rep):
             lines.append(f"Added {rep.reviews} reviews from the {_dev()}"
                          + (" (a backup was made first)." if _backed_up else "."))
             if rep.readded:
@@ -639,14 +654,17 @@ if mw is not None:
     def on_restore() -> None:
         _done.clear()
         _backed_up.clear()
-        target = _pick_target("Restore from a backup", "Puts a backup of the decks on the {dev} back on it (the "
-                              "add-on keeps one from before each sync that changed them). Reviews still on the "
-                              "{dev} are added to Anki first.")
+        made = _keep("keep_reader_backups", backup.KEEP_READER_BACKUPS) > 0
+        target = _pick_target("Restore from a backup", "Puts a backup of the decks on the {dev} back on it ("
+                              + ("the add-on keeps one from before each sync that changed them" if made else
+                                 "no new backups are made: keep_reader_backups is 0 in the add-on's settings")
+                              + "). Reviews still on the {dev} are added to Anki first.")
         if not target:
             return
         if not _my_backups():  # before the reader is looked for
-            showWarning(f"There is no backup of an {_dev()} with this collection's decks yet. The add-on makes "
-                        "one before each sync that changes the decks on the reader.")
+            showWarning(f"There is no backup of an {_dev()} with this collection's decks"
+                        + (" yet. The add-on makes one before each sync that changes the decks on the reader." if made
+                           else ". None are made: keep_reader_backups is 0 in the add-on's settings."))
             return
         if target == "wifi":
             root = _wifi_root()
@@ -667,6 +685,8 @@ if mw is not None:
                 if b.get("collection") == fmt.collection_id(mw.col) and b.get("device") == _device()]
 
     def _restore(dev: Device | None, root: str, firmware: str | None) -> None:
+        if firmware is None:  # an SD card folder: the version the reader left on it, if any
+            firmware = checks.card_firmware(root)
         problem = fmt.firmware_problem(firmware) if firmware is not None else None
         if problem:
             showWarning(problem)
