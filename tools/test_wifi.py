@@ -47,6 +47,7 @@ class FakeReader(BaseHTTPRequestHandler):
     sd = ""
     device = "xteink_x4_pro"  # /api/status "device" (X3/X4 readers say "X3"/"X4")
     version = FIRMWARE  # /api/status "version"
+    clock_off = 0  # /api/status "time" is this many seconds off the real time
     uploads: list[str] = []
     requests = 0
     posts = 0
@@ -88,8 +89,8 @@ class FakeReader(BaseHTTPRequestHandler):
             return self._drop()
         path, q = self._q()
         if path == "/api/status":
-            return self._send(200, json.dumps({"device": self.device, "version": self.version}).encode(),
-                              "application/json")
+            st = {"device": self.device, "version": self.version, "time": int(time.time()) + self.clock_off}
+            return self._send(200, json.dumps(st).encode(), "application/json")
         if path == "/api/files":
             d = self._local(q["path"])
             if not os.path.isdir(d):  # the reader answers an empty list for a missing folder

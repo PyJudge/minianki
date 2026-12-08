@@ -28,6 +28,10 @@ void ensureLauncher();
 // Makes the next "reader" restart (and a wake) open the decks: File Transfer and
 // the USB drive reboot when they end.
 void returnToDecksAfterRestart();
+// At boot, after the reader went down inside a deck (a power cut can leave cards.bin
+// behind reviews.log): loads the decks once, which redoes the log's last change
+// (Store::repairLastWrite) before File Transfer or the USB drive can hand the files out.
+void repairAfterRestart();
 // Join Network reboots first on boards without touch (X3, X4, X4C) for a fresh heap:
 // whether File Transfer was opened from the decks survives that reboot here.
 void setReturnAfterJoin(bool toDecks);

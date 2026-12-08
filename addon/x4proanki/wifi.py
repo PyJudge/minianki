@@ -57,6 +57,7 @@ class Device:
         self.ws_port = ws_port  # the reader's WebSocket upload (CrossPointWebServer.h wsPort)
         self.notify = None  # notify(text): told when a request is tried again (push sets it)
         self.cancelled = None  # cancelled() -> bool: asked before a request is tried again
+        self.clock = None  # the reader's clock at /api/status (UTC seconds), None: not told
         self.host = host.strip().rstrip("/")
         self.base = "http://" + self.host
         self.timeout = timeout

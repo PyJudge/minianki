@@ -336,7 +336,7 @@ def main() -> int:
     s.col.sched.set_due_date([s.cids[1]], "0")
     time.sleep(1.1)
     s.export()
-    s.reader_answers([s.cids[0]])
+    s.reader_answers([s.cids[0]], bury=[(s.nid(s.cids[0]), 1)])  # the reader buried the new sibling
     s.merge()
     check(s.col.get_card(s.cids[1]).queue == 2, "new answer does not bury a review sibling",
           s.col.get_card(s.cids[1]).queue)
@@ -345,7 +345,7 @@ def main() -> int:
     # 1) A card deleted in Anki and answered on the reader today, siblings buried: the
     #    merge goes through once, its review joins the history, nothing counted twice.
     s = two_sided(bury_new=True)
-    s.reader_answers([s.cids[0]])
+    s.reader_answers([s.cids[0]], bury=[(s.nid(s.cids[0]), 1)])  # the reader buried the new sibling
     s.col.remove_cards_and_orphaned_notes([s.cids[0]]) if hasattr(s.col, "remove_cards_and_orphaned_notes") \
         else s.col.db.execute("delete from cards where id = ?", s.cids[0])
     try:
@@ -397,7 +397,7 @@ def main() -> int:
     # 4) A sibling buried by the merge stays buried through a later merge of the same
     #    export that only changes its flag.
     s = two_sided(bury_new=True)
-    s.reader_answers([s.cids[0]])
+    s.reader_answers([s.cids[0]], bury=[(s.nid(s.cids[0]), 1)])  # the reader buried the new sibling
     s.merge()
     s.reader_answers([], extra="F,{id},{seq}," + str(s.cids[1]) + ",1," + str(int(time.time() * 1000)) + "\n")
     s.merge()
@@ -501,7 +501,7 @@ def main() -> int:
     # merge buried yesterday was unburied by Anki at the day rollover (which leaves mod
     # as it is, rslib bury_and_suspend.rs unbury_on_day_rollover): it stays unburied.
     s = two_sided(bury_new=True)
-    s.reader_answers([s.cids[0]])
+    s.reader_answers([s.cids[0]], bury=[(s.nid(s.cids[0]), 1)])  # the reader buried the new sibling
     s.merge()
     mod = s.col.get_card(s.cids[1]).mod
     s.col.db.execute("update cards set queue = 0 where id = ?", s.cids[1])  # the rollover's unbury
@@ -566,7 +566,7 @@ def main() -> int:
     #     reader's answer is not buried; one buried gets the answer's time; a note deleted
     #     on the reader buries nothing.
     s = two_sided(bury_new=True)
-    s.reader_answers([s.cids[0]])
+    s.reader_answers([s.cids[0]], bury=[(s.nid(s.cids[0]), 1)])  # the reader buried the new sibling
     time.sleep(1.1)
     s.col.sched.reposition_new_cards([s.cids[1]], starting_from=500, step_size=1, randomize=False,
                                      shift_existing=False)  # in Anki, after the reader's answer
@@ -574,7 +574,7 @@ def main() -> int:
     check(s.col.get_card(s.cids[1]).queue == 0, "sibling changed in Anki after the answer: not buried",
           s.col.get_card(s.cids[1]).queue)
     s = two_sided(bury_new=True)
-    s.reader_answers([s.cids[0]])
+    s.reader_answers([s.cids[0]], bury=[(s.nid(s.cids[0]), 1)])  # the reader buried the new sibling
     answer_s = s.last_ms // 1000
     s.merge()
     c = s.col.get_card(s.cids[1])

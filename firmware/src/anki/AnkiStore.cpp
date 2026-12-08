@@ -13,6 +13,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <memory>
+#include <new>
 
 #include "CrossPointState.h"
 #include "util/DictHtmlPages.h"
@@ -1203,6 +1205,12 @@ void formatInterval(const uint32_t secs, char* buf, const size_t len) {
   } else {
     snprintf(buf, len, "%.1fy", days / 365.0);
   }
+}
+
+void repairAfterRestart() {
+  if (Store::resumePoint().deck < 0) return;
+  std::unique_ptr<Store> store(new (std::nothrow) Store());
+  if (store) store->load();
 }
 
 }  // namespace anki

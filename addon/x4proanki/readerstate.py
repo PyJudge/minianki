@@ -98,9 +98,10 @@ def save(state_dir: str, st: dict) -> None:
     keep_latest(os.path.dirname(path), KEEP_STATES, lambda n: n.endswith(".json"))
 
 
-def new_card(ak, nid: int, did: int, flag: int) -> dict:
-    """`flag`: Anki's flag colour (1-7), 0 for none. The reader shows any colour as "on"."""
-    return {"rec": fmt.akcard_bytes(ak).hex(), "nid": nid, "did": did, "flag": int(flag) & 7}
+def new_card(ak, nid: int, did: int, flag: int, mod: int | None = None) -> dict:
+    """`flag`: Anki's flag colour (1-7), 0 for none. The reader shows any colour as "on".
+    `mod`: Anki's modification time of the card as sent (merger._changed_in_anki)."""
+    return {"rec": fmt.akcard_bytes(ak).hex(), "nid": nid, "did": did, "flag": int(flag) & 7, "mod": mod}
 
 
 # What tells the reader's /anki folder from someone's own "anki" folder: any of these in it
@@ -231,7 +232,7 @@ def from_legacy(col, state_dir: str, sd_root: str, export_id: str, parse) -> dic
         if int(cid) in first_change:
             on = not first_change[int(cid)]
         cards[cid] = {"rec": c["rec"], "nid": c.get("nid") or nid, "did": c.get("did") or did,
-                      "flag": (colour or 1) if on else 0}
+                      "flag": (colour or 1) if on else 0, "mod": c.get("mod")}
     st = {"export": export, "legacy": True, "decks": {}, "today": {}, "cards": cards}
     for path in legacy_logs(sd_root, f"reviews.merged-{export_id}-"):
         with open(path, encoding="utf-8", errors="replace") as f:

@@ -169,7 +169,9 @@ if mw is not None:
                 showWarning(_mismatch(found_dev, sd_card=False))  # before anything is read or written
                 return
             _did(f"Connected to the {_dev()} ({host})")
-            then(Device(host), st.get("version") or "")
+            dev = Device(host)
+            dev.clock = st.get("time")  # its clock now (UTC seconds), checked as Anki's sync checks
+            then(dev, st.get("version") or "")
 
         def failed(e: Exception) -> None:
             watch.stop()
@@ -414,16 +416,7 @@ if mw is not None:
         """Main thread: the checks, which decks are on the reader, the window, then merge, write, send."""
         try:
             restore_interrupted(root)
-            try:
-                checks.before_sync(mw.col, root, _state_dir(), firmware)
-            except checks.ClockProblem as e:
-                # The reader cannot take its day back, so after its time zone is set the same
-                # answers still look off: the user says whether to merge them anyway.
-                if not askUser(f"{e}\n\nThe reviews keep their real times in Anki; only the reader's "
-                               "today counts were off.\n\nMerge now? (Yes: the time zone is set, or merge "
-                               "anyway. No: stop, nothing is changed.)", defaultno=True):
-                    return
-                checks.before_sync(mw.col, root, _state_dir(), firmware, clock_ok=True)
+            checks.before_sync(mw.col, root, _state_dir(), firmware, dev.clock if dev is not None else None)
             try:
                 rd = readerdecks.read(mw.col, root, _chosen_before())
             except readerdecks.ReaderDecksError as e:
@@ -500,10 +493,8 @@ if mw is not None:
 
     def _merge(dev: Device | None, root: str, rd, readd: list[str]) -> None:
         def merge_and_compare(_progress):
-            # Over Wi-Fi the reader's own card file is asked for only to check its last change.
-            cards = (lambda did: dev.download(f"/{fmt.SD_DIR}/{fmt.DECKS_DIR}/{did}/cards.bin")) if dev else None
             rep = merge_log(mw.col, root, _state_dir(), before_write=_backup_collection, readd=readd,
-                            keep_logs=_keep("keep_logs", readerstate.KEEP_LOGS), reader_cards=cards)
+                            keep_logs=_keep("keep_logs", readerstate.KEEP_LOGS))
             try:  # off the main thread too: it reads every card of the reader's decks and hashes their images
                 changes = compare(mw.col, root, _state_dir(), rd.roots, rd.excluded, device=_device())
             except Exception as e:  # noqa: BLE001 — cannot tell: make the export again
@@ -598,7 +589,7 @@ if mw is not None:
             lines.append(f"Cards taking the {_dev()}'s state (changed there last): {rep.applied}")
             lines.append(f"Cards keeping Anki's state (changed in Anki last; reviews added to history): "
                          f"{rep.revlog_only}")
-            lines.append(f"Counted as studied today in Anki (toward the daily limits): {rep.studied_today}")
+            lines.append(f"Decks taking the {_dev()}'s today counts (studied there last): {rep.studied_today}")
             lines.append(f"Notes deleted on the {_dev()}, now deleted in Anki: {rep.notes_deleted}")
         elif rep is not None:
             lines.append(f"No new reviews on the {_dev()}.")

@@ -123,7 +123,9 @@ def main() -> int:
     a, b, c = cids[0], cids[1], cids[3]
     t0 = int(time.time())
     col.set_user_flag_for_cards(3, [a])  # Anki: A changed (flag, and its time moved on)
-    col.db.execute("update cards set mod = ? where id = ?", t0 - 100, a)
+    # A change in Anki stamps the card with the time of that change, after the export.
+    time.sleep(1.1)
+    col.db.execute("update cards set mod = ? where id = ?", int(time.time()), a)
     col.set_user_flag_for_cards(3, [b])  # Anki: B flagged only (time as exported)
     log = (f"F,{rep3.export_id},1,{a},1,{t0 * 1000}\n"   # reader marks A after Anki's change
            f"F,{rep3.export_id},2,{b},0,{t0 * 1000}\n"   # reader unmarks B

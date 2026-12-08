@@ -36,6 +36,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string_view>
 
 #include "ClippingStore.h"
@@ -734,6 +735,7 @@ void CrossPointWebServer::handleStatus() const {
   doc["rssi"] = apMode ? 0 : WiFi.RSSI();
   doc["freeHeap"] = ESP.getFreeHeap();
   doc["uptime"] = millis() / 1000;
+  doc["time"] = static_cast<int64_t>(time(nullptr));  // the clock (UTC seconds), checked as Anki's sync does
   // Tells the EPUB optimizer to keep the book's TTF/OTF fonts (BookFontSystem).
   doc["embeddedFonts"] = CROSSPOINT_VECTOR_FONTS != 0;
   // ?plugin=<name> adds a stable device ID for that plugin: sha256(secret ||

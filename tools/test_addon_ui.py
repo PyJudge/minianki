@@ -333,6 +333,8 @@ def main() -> int:
     check("no record of the export" in infos[0], "summary says this computer had no record of the export")
     check(decks_on_reader() == {"W renamed"}, f"the renamed deck went back to the reader ({decks_on_reader()})")
     check("✓ Added 2 reviews to Anki" in "\n".join(labels), "progress lists the merge as done")
+    # The reader's last answer (a second after the rename) is the deck's later change: the
+    # deck takes the reader's counts, as Anki's sync takes a deck from the later side.
     check(col.decks.get(did)["newToday"][1] == 2, "the reader's two new cards count toward Anki's daily limit")
 
     # 3. Adding V keeps W: the reader holds both.
@@ -454,27 +456,25 @@ def main() -> int:
           "firmware mismatch: nothing changed on the reader or in Anki")
     FakeReader.version = test_merge.FIRMWARE
 
-    # 11. The reader counts its last answer on another day than Anki (its time zone is
-    # off): asks; "No" changes nothing, "Yes" merges (the reader cannot take its day back,
-    # so after the time zone is set the same answers still look off).
+    # 11. The reader's clock is trusted: a reader that counted its day in another time zone
+    # is merged with no question (its count of another day is not taken).
     state_path = os.path.join(sd, "anki", "state.json")
     st = json.load(open(state_path))
     st["day"] += 1
     json.dump(st, open(state_path, "w"))
+    # Its clock is wrong now (never set: 1970): refused as Anki refuses, nothing changed.
+    FakeReader.clock_off = -int(time.time())
     before = reader_files()
     asked.clear()
-    answers[:] = [False]
     sync([], quiet=True)
-    check(any("time zone" in a and "Settings > System > Clock" in a and "Merge now?" in a for a in asked),
-          f"time zone: asks {asked}")
-    check(not warnings and reader_files() == before and col.db.scalar("select count() from revlog") == revs,
-          f"time zone, No: nothing changed {warnings}")
+    check(any("clock is not set" in w for w in warnings) and not asked and reader_files() == before
+          and col.db.scalar("select count() from revlog") == revs,
+          f"clock wrong now: refused, nothing changed {warnings} {asked}")
+    FakeReader.clock_off = 0
     asked.clear()
-    answers[:] = [True]
     sync([])
-    check(any("time zone" in a for a in asked), f"asked again on the next sync: {asked}")
-    check(not warnings and "Added 1 reviews" in (infos or [""])[0], f"Yes: merges {warnings} {infos[:1]}")
-    check("today's study counts" in infos[0], f"and the reader's counts are set right: {infos[:1]}")
+    check(not asked and not warnings and "Added 1 reviews" in (infos or [""])[0],
+          f"another time zone: no question, merged {asked} {warnings} {infos[:1]}")
 
     # 12. The collection lost reviews that were merged (a backup restored): the add-on
     # asks. Closing the box (Esc) or Cancel stops the sync and changes nothing (asked again
@@ -708,22 +708,6 @@ def main() -> int:
     mw.config["device"] = "x4pro"
     addon._pick_target = lambda *a: "wifi"
 
-    # 21b. The reader logged an answer and lost power before it wrote the card; the sync
-    # comes before the reader repaired its file: the deck is sent again from Anki.
-    sync([])
-    reader = Reader(sd, export()["export_id"])
-    reader.seq = 650
-    reader.save_cards = False
-    reader.answer(cids[1], 3, int(time.time() * 1000) + 65000)
-    reader.write()
-    eid = export()["export_id"]
-    sync([])
-    check(not warnings and "Added 1 reviews" in infos[0] and "did not save its last change" in infos[0]
-          and export()["export_id"] != eid, f"a card file behind the reader's log: its deck is sent again {warnings} {infos[:1]}")
-    sent_card = test_merge.reader_cards(sd)[cids[1]]
-    check(sent_card.reps == col.get_card(cids[1]).reps,
-          f"and the reader's card is Anki's again ({sent_card.reps}, {col.get_card(cids[1]).reps})")
-
     # 22. A reader left by another computer's Wi-Fi send that did not finish (its marker, deck
     # files, no export.json), synced over Wi-Fi here: said and asked, as for an SD card folder.
     sync([])
@@ -756,7 +740,7 @@ def main() -> int:
     asked.clear()
     answers[:] = [False]
     sync([], quiet=True)
-    check(len(asked) == 1 and "another Anki collection" in asked[0] and "time zone" not in asked[0] and not warnings,
+    check(len(asked) == 1 and "another Anki collection" in asked[0] and not warnings,
           f"another collection's reader: asked about the collection only {asked} {warnings}")
     srv.shutdown()
     col.close()

@@ -72,36 +72,32 @@ def today(s: Setup, key: str) -> int:
 
 
 def main() -> int:
-    # 27. The same card on both sides the same day: counted once.
+    # 27. Today's counts follow Anki's sync rule for decks: the side that changed the deck
+    # last (here: counted an answer in it last) gives the deck's counts; the other side's
+    # are not added (rslib sync/collection/changes.rs merge_decks). Every answer is in the
+    # history either way.
     s = Setup()
-    x, y, z = s.cids[:3]
+    x, y = s.cids[:2]
     answer_in_anki(s, x)
     check(today(s, "newToday") == 1, "Anki counted its own answer to a new card")
     time.sleep(1.1)
-    s.reader_answers([x])  # the reader still had it as a new card
+    s.reader_answers([y])  # later: the reader's deck is the newer one
     rep = s.merge()
-    check(rep.reviews == 1 and today(s, "newToday") == 1 and rep.studied_today == 0,
-          "new card answered on the reader and in Anki: one new card today", (today(s, "newToday"), rep))
-    s.reader_answers([y])
-    s.merge()
-    check(today(s, "newToday") == 2, "another new card on the reader only: counted", today(s, "newToday"))
-    answer_in_anki(s, z)
-    s.merge()
-    check(today(s, "newToday") == 3, "a new card in Anki only: counted by Anki alone", today(s, "newToday"))
+    check(today(s, "newToday") == 1 and rep.studied_today == 1,
+          "the reader answered last: the deck takes the reader's count (its one new card)", (today(s, "newToday"), rep))
+    check(s.col.db.scalar("select count() from revlog") == 2, "both answers are in the history")
     s = Setup()
     x, y = s.cids[:2]
     make_due(s, x)
     make_due(s, y)
     time.sleep(1.1)
     s.export()
-    s.reader_answers([x, y])  # the reader first this time, merged after Anki's answer
-    time.sleep(1.1)
-    answer_in_anki(s, x)
-    check(today(s, "revToday") == 1, "Anki counted its own review")
+    s.reader_answers([x, y])
+    time.sleep(max(0.0, s.last_ms / 1000 - time.time()) + 1.1)
+    answer_in_anki(s, x)  # after the reader's last answer: Anki's deck is the newer one
     rep = s.merge()
-    check(rep.reviews == 2 and today(s, "revToday") == 2 and today(s, "newToday") == 0,
-          "due review answered on both sides: one review today (and the reader's other one)",
-          (today(s, "revToday"), today(s, "newToday")))
+    check(today(s, "revToday") == 1 and rep.studied_today == 0,
+          "Anki answered last: Anki's count stays", (today(s, "revToday"), rep))
     check(s.col.db.scalar("select count() from revlog where cid = ?", x) == 2, "both answers are in the history")
 
     # 3. Buried by hand in Anki after the reader's answer: Anki's card stays, as the later
@@ -223,28 +219,6 @@ def main() -> int:
         ch = compare(s.col, s.sd, s.state, [s.did], [])
         check(ch.decks == {s.did} and any("edited in Anki, for 1 cards" in r for r in ch.reasons),
               f"{{{{{field}}}}} shown and a {change} changed: the card's text is made again", ch.reasons)
-
-    # 7. The queue an answer started from, by its revlog fields (answers added again).
-    def from_queue(last_ivl: int, kind: int) -> int:
-        return merger._from_queue(types.SimpleNamespace(revlog=(1, last_ivl, 0, kind, 0)))
-
-    check([from_queue(0, 0), from_queue(-600, 0), from_queue(2, 0), from_queue(1, 2), from_queue(5, 1),
-           from_queue(-86400, 0)] == [0, 1, 3, 3, 2, 1],
-          "new, learning, day-learn (steps in days are positive), relearn in days, review, a long step in seconds")
-    s = Setup()
-    conf = s.col.decks.config_dict_for_deck_id(s.did)
-    conf["new"]["delays"] = [1, 2880]  # the second step is two days
-    s.col.decks.update_config(conf)
-    time.sleep(1.1)
-    s.export()
-    reader = Reader(s.sd)
-    now = int(time.time() * 1000)
-    reader.answer(s.cids[0], 3, now)  # new -> the step of two days
-    reader.answer(s.cids[0], 3, now + 2 * 86400 * 1000)  # answered from the day-learn queue
-    reader.write()
-    first, second = read_log(open(os.path.join(s.sd, "anki", "reviews.log")).read()).answers
-    check(first.card.queue == 3 and second.revlog[1] > 0 and merger._from_queue(second) == 3,
-          "the reader's log of a day-learn answer reads as one", (first.card.queue, second.revlog))
 
     # 8. A kept log is added again (the collection lost its review) and the same card is
     # answered today: today's answer starts from the reader's state at the last sync (a
@@ -504,74 +478,6 @@ def main() -> int:
     s.merge()
     check(today(s, "revToday") == 1 and today(s, "newToday") == 0,
           "day-learn card with a step under a day, answered on both sides: one review", today(s, "revToday"))
-    # Without the reader's state: the row before it in the history gave the card a day.
-    s = Setup()
-    x = s.cids[0]
-    day_learn(s, x, 600)
-    yesterday_ms = int(time.time() * 1000) - 86400 * 1000
-    s.col.db.execute("insert into revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type) "
-                     "values (?, ?, -1, 3, 1, 0, 0, 1000, 0)", yesterday_ms, x)
-    answer_in_anki(s, x)
-    day_start_ms = fmt.day_start_secs(s.col) * 1000
-    check(merger._counted_in_anki(s.col, x, day_start_ms, set()) == (False, True),
-          "told by the earlier row (an interval in days), without the reader's state",
-          s.col.db.all("select type, ivl, lastIvl from revlog where cid = ?", x))
-    s.col.db.execute("update revlog set ivl = -600 where id = ?", yesterday_ms)
-    check(merger._counted_in_anki(s.col, x, day_start_ms, set()) == (False, False),
-          "a step that stayed within its day is a learning answer: not counted")
-    check(merger._from_queue(types.SimpleNamespace(revlog=(1, -36000, 0, 0, 0)), prev_ivl=1) == 3 and
-          merger._from_queue(types.SimpleNamespace(revlog=(1, -36000, 0, 0, 0)), prev_ivl=-600) == 1,
-          "the same for an answer added again from a kept log")
-
-    # R8 (the add-on's side). The reader logs a change, then writes cards.bin. When the
-    # power went in between and the sync comes before the reader repaired its file, the
-    # deck is made again (kept as it is, the card would start from its old state there).
-    for what in ("an answer", "a flag", "a note deletion", "the undo of a deletion"):
-        s = Setup()
-        x = s.cids[0]
-        reader = Reader(s.sd)
-        reader.save_cards = False  # the power goes before cards.bin is written
-        now = int(time.time() * 1000)
-        if what == "an answer":
-            reader.answer(x, 3, now)
-            reader.write()
-        elif what == "a flag":
-            reader.write(f"F,{reader.export_id},1,{x},1,{now}\n")
-        else:
-            whole = Reader(s.sd)  # the deletion itself was saved; then its undo was only logged
-            whole.write(f"D,{whole.export_id},1,{s.nid(x)},{now}\n")
-            reader.write(f"U,{reader.export_id},1\n", append=True) if what.startswith("the undo") else None
-            if what == "a note deletion":  # logged, the cards not hidden: as before the deletion
-                export_bytes = open(os.path.join(s.sd, "anki", "decks", str(s.did), "cards.bin"), "rb").read()
-                flags_at = fmt.RECORD_SIZE - fmt.RECORD_TAIL.size + 10
-                raw = bytearray(export_bytes)
-                for i in range(0, len(raw), fmt.RECORD_SIZE):
-                    raw[i + flags_at] &= ~fmt.FLAG_DELETED
-                open(os.path.join(s.sd, "anki", "decks", str(s.did), "cards.bin"), "wb").write(raw)
-        s.merge()
-        ch = compare(s.col, s.sd, s.state, [s.did], [])
-        check(ch.decks == {s.did} and any("did not save its last change" in r for r in ch.reasons),
-              f"{what} in the log but not in cards.bin: the deck is made again", (ch.decks, ch.reasons))
-        export_decks(s.col, [s.did], s.sd, s.state, changes=ch)
-        check(s.why() == [], "and then the reader is up to date", s.why())
-    s = Setup()
-    x = s.cids[0]
-    s.reader_answers([x])
-    s.merge()
-    check(s.why() == [], "an answer that is in cards.bin too: the deck stays", s.why())
-    staging = Setup()  # a Wi-Fi copy: its card files are not the reader's, so they are not looked at
-    open(os.path.join(staging.sd, fmt.WIFI_MANIFEST), "w").write("{}")
-    reader = Reader(staging.sd)
-    reader.save_cards = False
-    reader.answer(staging.cids[0], 3, int(time.time() * 1000))
-    reader.write()
-    staging.merge()
-    check(staging.why() == [], "a Wi-Fi copy's own card files are not taken for the reader's", staging.why())
-    rep = merger.merge_log(staging.col, staging.sd, staging.state, reader_cards=lambda did: open(
-        os.path.join(staging.sd, "anki", "decks", str(did), "cards.bin"), "rb").read())
-    check(any("did not save its last change" in r for r in staging.why()),
-          "over Wi-Fi the reader's card file is asked for: behind its log, the deck is made again", staging.why())
-
     # R10. FSRS cards without a memory state. Anki answers them: with a state made from the
     # interval and ease when the card has an interval, as a first answer when it has none
     # (a new card given a due date, a learning card that came from elsewhere). The reader
@@ -607,24 +513,20 @@ def main() -> int:
           [(reader.cards[x].interval, s.col.get_card(x).ivl, round(reader.cards[x].stability, 4),
             s.col.get_card(x).memory_state) for x in s.cids])
 
-    # R6. Today's answers are those since the day's start by the local calendar. The merge
-    # and the export's practice lists ask one helper (tested on days of 23 and 25 hours below).
+    # R6. Today's answers are those since the day's start by the local calendar: the export's
+    # practice lists ask one helper (tested on days of 23 and 25 hours below).
     s = Setup()
     real = fmt.day_start_secs
     fmt.day_start_secs = lambda col, now=None: int(time.time()) + 3600  # "the day starts in an hour"
     try:
-        s.reader_answers([s.cids[0]])
-        rep = s.merge()
-        check(rep.reviews == 1 and rep.studied_today == 0 and today(s, "newToday") == 0,
-              "the merge counts for today by fmt.day_start_secs", rep)
         s.col.db.execute("insert into revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type) "
                          "values (?, ?, -1, 1, -60, -60, 0, 1000, 0)", int(time.time() * 1000), s.cids[1])
         s.export()
-        check(read(s.sd, "state.json")["decks"][0]["mistakes"] == [], "so does the export's practice list")
+        check(read(s.sd, "state.json")["decks"][0]["mistakes"] == [], "the export's practice list asks fmt.day_start_secs")
     finally:
         fmt.day_start_secs = real
     s.export()
-    check(len(read(s.sd, "state.json")["decks"][0]["mistakes"]) == 2, "(with the real day start both cards are in it)",
+    check(len(read(s.sd, "state.json")["decks"][0]["mistakes"]) == 1, "(with the real day start the card is in it)",
           read(s.sd, "state.json")["decks"][0]["mistakes"])
 
     # A card whose /anki holds only the marker of a Wi-Fi send that died at once is the
@@ -645,28 +547,13 @@ def main() -> int:
     except exporter.ExportError as e:
         check("did not write" in str(e), "someone's own anki folder is still refused", e)
 
-    # 9. The time zone check on a day of 25 hours (clocks set back): an answer half an
-    # hour into yesterday is yesterday's, also 48.5 hours before today's end.
+    # 9 / R6. Days of 23 and 25 hours (clocks changed): the day's start by the local calendar.
     tz, zone = os.environ.get("TZ"), ZoneInfo("America/New_York")
     os.environ["TZ"] = "America/New_York"
     time.tzset()
     real_time = checks.time.time
     try:
-        now = datetime(2026, 11, 1, 12, 0, tzinfo=zone).timestamp()  # the clocks went back at 2:00 this morning
-        last = datetime(2026, 10, 31, 4, 30, tzinfo=zone).timestamp()
-        cutoff = datetime(2026, 11, 2, 4, 0, tzinfo=zone).timestamp()
-        col = types.SimpleNamespace(sched=types.SimpleNamespace(today=100, day_cutoff=int(cutoff)),
-                                    get_config=lambda key, default=None: 4)
-        log = types.SimpleNamespace(answers=[types.SimpleNamespace(answered_ms=int(last * 1000))])
-        checks.time.time = lambda: now
-        check(cutoff - last > 2 * 86400 and checks.days_before(now, last, 4) == 1, "yesterday was 25 hours long")
-        check(checks.clock_problem(col, {"day": 99, "decks": [{"new": 1}]}, log) is None,
-              "the reader counted that answer yesterday, as Anki does: no time zone warning")
-        check(checks.clock_problem(col, {"day": 98, "decks": [{"new": 1}]}, log) is not None,
-              "counted a day earlier: the warning")
-        check(checks.days_before(now, datetime(2026, 11, 1, 3, 59, tzinfo=zone).timestamp(), 4) == 1 and
-              checks.days_before(now, datetime(2026, 11, 1, 4, 0, tzinfo=zone).timestamp(), 4) == 0,
-              "the day starts at the rollover hour")
+        col = types.SimpleNamespace(get_config=lambda key, default=None: 4)
         # R6. The day's start in the last hours of a 25-hour day (the clocks are back already,
         # the day began before that) and of a 23-hour day: not 24 hours before its end.
         def start(*when) -> float:

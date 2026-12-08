@@ -272,28 +272,17 @@ def main() -> int:
     check(sorted(os.listdir(os.path.join(other.sd, "anki"))) == ["decks", "export.json", fmt.FIRMWARE_FILE, "state.json"]
           and checks.card_firmware(other.sd) == FIRMWARE, "an export keeps the reader's firmware.txt",
           os.listdir(os.path.join(other.sd, "anki")))
-    # The day: the reader counted its last answer on another day than Anki gives that time.
+    # The reader's clock is trusted: another day on the reader (another time zone) is no question.
     json.dump({**st, "day": st["day"] - 1}, open(os.path.join(s.sd, "anki", "state.json"), "w"))
-    for attempt in ("first", "next"):
+    checks.before_sync(s.col, s.sd, s.state)
+    check(s.col.db.scalar("select count() from revlog") == 0 and os.path.exists(os.path.join(s.sd, "anki", "reviews.log")),
+          "another day on the reader: the checks pass, nothing merged yet")
+    for off, allowed in ((200, True), (400, False), (-int(time.time()), False)):
         try:
-            checks.before_sync(s.col, s.sd, s.state)
-            check(False, f"another day on the reader did not stop the {attempt} sync")
-        except checks.ClockProblem as e:
-            check("time zone" in str(e), f"another day on the reader: the {attempt} sync asks", e)
-    check(s.col.db.scalar("select count() from revlog") == 0 and os.path.exists(os.path.join(
-        s.sd, "anki", "reviews.log")), "nothing merged, the log stays")
-    checks.before_sync(s.col, s.sd, s.state, clock_ok=True)
-    # Another collection's decks: its days are not this collection's, so the day is not
-    # compared (the sync asks about the other collection instead).
-    ex = read(s.sd, "export.json")
-    json.dump({**ex, "collection": "another-collection"}, open(os.path.join(s.sd, "anki", "export.json"), "w"))
-    checks.before_sync(s.col, s.sd, s.state)
-    check(readerdecks.read(s.col, s.sd).other_collection, "another collection's reader: no question about its clock")
-    json.dump(ex, open(os.path.join(s.sd, "anki", "export.json"), "w"))
-    check(True, "merge anyway (clock_ok): goes on")
-    zero = {**st, "day": st["day"] - 1, "decks": [{"new": 0, "rev": 0, "mistakes": []}]}
-    json.dump(zero, open(os.path.join(s.sd, "anki", "state.json"), "w"))
-    checks.before_sync(s.col, s.sd, s.state)
+            checks.before_sync(s.col, s.sd, s.state, FIRMWARE, reader_time=int(time.time()) + off)
+            check(allowed, f"Wi-Fi: the reader's clock {off} s off: goes on (refused only past 5 minutes, as Anki)")
+        except checks.StopSync as e:
+            check(not allowed and "clock is not set" in str(e), f"Wi-Fi: the reader's clock {off} s off: refused", e)
     check(True, "nothing counted today: the day is not judged")
     # Unreadable files.
     open(os.path.join(s.sd, "anki", "state.json"), "w").write("{cut")

@@ -383,11 +383,12 @@ def compare(col, sd_root: str, state_dir: str, roots: list[int], excluded: list[
                 flagged += only_flag
                 changed += not only_flag
                 diff += 1
-            elif c["flag"] != card.user_flag():
-                # Another colour of a flag that is on: nothing to send (the reader shows on or
-                # off), but this sync has seen it. The state takes the colour, so that a flag
-                # change made on the reader after this is not taken for a change on both sides.
-                c["flag"] = card.user_flag()
+            elif c["flag"] != card.user_flag() or c.get("mod") != card.mod:
+                # Nothing the reader shows changed (another colour of a flag that is on, a change
+                # it does not show): both sides agree, so the state takes Anki's colour and time.
+                # Otherwise a later change on the reader would be taken for a change on both
+                # sides (merger._changed_in_anki).
+                c["flag"], c["mod"] = card.user_flag(), card.mod
                 recoloured = True
             if c.get("src") != src:
                 edited += 1
@@ -400,11 +401,6 @@ def compare(col, sd_root: str, state_dir: str, roots: list[int], excluded: list[
         if n:
             images += n
             ch.decks.add(did)
-    # A deck whose card file the reader did not bring up to its log (merger._behind_log).
-    behind = [d for d in st.get("behind", []) if d in with_cards and str(d) in st["decks"]]
-    if behind:
-        ch.decks.update(behind)
-        ch.reasons.append("the reader did not save its last change to its cards (a power cut?)")
     if added or changed:
         ch.reasons.append(f"{added + changed} cards added or changed in Anki")
     if flagged:
@@ -559,7 +555,7 @@ def _convert_deck(col, did: int, out: str, old: str, width: int, rep: ExportRepo
             # The deck index in the record is not used: the reader knows the deck by its folder.
             cards_f.write(fmt.record_bytes(ak, card.nid, 0, text_off, flags, card.mod, card.ord))
             cids.append(cid)
-            cards[str(cid)] = {**readerstate.new_card(ak, card.nid, did, card.user_flag()),
+            cards[str(cid)] = {**readerstate.new_card(ak, card.nid, did, card.user_flag(), card.mod),
                                "src": sources.get(cid)}
             rep.converted += 1
     media.prune()

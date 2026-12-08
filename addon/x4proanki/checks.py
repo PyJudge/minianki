@@ -1,7 +1,8 @@
 """What a sync checks before it changes anything (docs/DESIGN.md section 6):
-the reader's files can be read, its firmware reads what this add-on writes, and
-its clock counts the same day as Anki. A failed check stops the sync with a
-message; the collection and the reader stay as they are.
+the reader's files can be read, its firmware reads what this add-on writes, and (over
+Wi-Fi) its clock is right now, as Anki's sync checks. What the reader recorded is
+trusted. A failed check stops the sync with a message; the collection and the reader
+stay as they are.
 """
 
 from __future__ import annotations
@@ -18,16 +19,19 @@ class StopSync(Exception):
     """The sync cannot go on; the message says why and what to do. Nothing was changed."""
 
 
-class ClockProblem(StopSync):
-    """The reader's clock looks set to another time zone. The user is asked: set it and
-    merge anyway, or stop (nothing changed)."""
+# Anki refuses to sync when the clocks differ by more than 5 minutes (rslib
+# sync/collection/status.rs): the times that decide which change is later would be wrong.
+CLOCK_SLACK_SECS = 300
+CLOCK_ERROR = ("Unable to sync: the reader's clock is not set to the correct time. Set it on the reader in "
+               "Settings > System > Clock, then sync again. Nothing was changed; its reviews stay on the reader.")
 
 
-def before_sync(col, sd_root: str, state_dir: str, firmware: str | None = None, clock_ok: bool = False) -> None:
-    """`clock_ok`: the user was told the time zone looks wrong and chose to merge anyway.
-    `firmware`: the reader's version over Wi-Fi (/api/status "version"); for an SD
-    card folder the version the reader left in state.json ("fw") is used, and
-    without one only the files are checked."""
+def before_sync(col, sd_root: str, state_dir: str, firmware: str | None = None,
+                reader_time: int | None = None) -> None:
+    """`firmware`: the reader's version over Wi-Fi (/api/status "version"); for an SD
+    card folder the version the reader left there (card_firmware) is used, and without
+    one only the files are checked. `reader_time`: the reader's clock over Wi-Fi
+    (/api/status "time", UTC seconds; an SD card folder cannot tell it)."""
     anki = os.path.join(sd_root, fmt.SD_DIR)
     try:
         export = readerstate.reader_export(sd_root)
@@ -57,13 +61,8 @@ def before_sync(col, sd_root: str, state_dir: str, firmware: str | None = None, 
         problem = fmt.firmware_problem(firmware)
         if problem:
             raise StopSync(problem)
-    # The reader's day is compared with this collection's only for this collection's decks
-    # (another collection counts its days from another date: the sync asks about that instead).
-    ours = export is not None and export.get("collection") in (None, fmt.collection_id(col))
-    if not clock_ok and ours and log is not None and state.get("export_id") == export.get("export_id"):
-        problem = clock_problem(col, state, log)
-        if problem:
-            raise ClockProblem(problem)
+    if reader_time is not None and abs(reader_time - time.time()) > CLOCK_SLACK_SECS:
+        raise StopSync(CLOCK_ERROR)
 
 
 def card_firmware(sd_root: str) -> str | None:
@@ -74,7 +73,7 @@ def card_firmware(sd_root: str) -> str | None:
     anki = os.path.join(sd_root, fmt.SD_DIR)
     try:
         with open(os.path.join(anki, fmt.FIRMWARE_FILE), encoding="utf-8", errors="replace") as f:
-            version = f.read().strip()
+            version = f.readline().strip()
         if version:
             return version
     except OSError:
@@ -84,26 +83,3 @@ def card_firmware(sd_root: str) -> str | None:
     except (OSError, ValueError):
         fw = None
     return fw if isinstance(fw, str) else None
-
-
-def days_before(now: float, then: float, rollover: int) -> int:
-    """How many of Anki's days `then` is before `now` (fmt.local_day: by local dates, so a
-    day of 23 or 25 hours, when the clocks change, is still one day)."""
-    return (fmt.local_day(now, rollover) - fmt.local_day(then, rollover)).days
-
-
-def clock_problem(col, state: dict, log) -> str | None:
-    """The reader counts its days in another time zone than this computer: the day it
-    gave its last answer (state.json "day", when it counted cards that day) is not the
-    day Anki gives that answer's time. Nothing is said when the reader studied nothing
-    today (no way to tell)."""
-    if not any(d.get("new") or d.get("rev") for d in state.get("decks", [])) or not log.answers:
-        return None
-    last = max(e.answered_ms for e in log.answers) // 1000
-    # Anki's day number of that time: today's, less the days since.
-    day = col.sched.today - days_before(time.time(), last, fmt.rollover_hour(col))
-    if day == state.get("day"):
-        return None
-    return ("The reader's clock is not in this computer's time zone: it counted its last answer on another day "
-            "than Anki does, so daily limits and today's counts would not match. On the reader, set the time "
-            "zone in Settings > System > Clock.")
