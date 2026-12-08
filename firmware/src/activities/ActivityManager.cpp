@@ -17,6 +17,7 @@
 #include "OpdsServerStore.h"
 #include "SdCardFontSystem.h"
 #include "activities/anki/AnkiDecksActivity.h"
+#include "anki/AnkiHooks.h"
 #include "boot_sleep/BootActivity.h"
 #include "boot_sleep/SleepActivity.h"
 #include "browser/OpdsBookBrowserActivity.h"
@@ -397,6 +398,7 @@ void ActivityManager::goToFullScreenMessage(std::string message, EpdFontFamily::
 }
 
 void ActivityManager::goHome(HomeMenuItem initialMenuItem, bool cleanInitialRefresh) {
+  anki::repairAfterRestart();  // miniAnki: once per boot (anki/AnkiHooks.h)
   if (initialMenuItem == HomeMenuItem::NONE && currentActivity) {
     const auto& activityName = currentActivity->name;
     if (activityName == "FileBrowser") {

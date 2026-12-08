@@ -1,6 +1,6 @@
 ---
 name: review-architecture
-description: "architecture audit of the current logical diff at firmware handoff: assess its long-term shape."
+description: "Architecture audit of the current logical diff at firmware handoff: assess its long-term shape."
 ---
 
 # Architecture review

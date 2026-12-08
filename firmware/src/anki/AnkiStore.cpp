@@ -13,8 +13,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <memory>
-#include <new>
 
 #include "CrossPointState.h"
 #include "util/DictHtmlPages.h"
@@ -172,6 +170,22 @@ bool lastLine(const char* path, char* out, const size_t len) {
   memmove(out, out + start, end - start);
   out[end - start] = '\0';
   return true;
+}
+
+// A last line cut short by a power cut (no newline after it) is removed, so that the next
+// line is not joined to it. It was never acted on: cards.bin is written after the line.
+void dropCutLine(const char* path) {
+  if (!Storage.exists(path)) return;
+  HalFile f = Storage.open(path, O_RDWR);
+  if (!f) return;
+  const size_t size = f.fileSize();
+  char tail[400];
+  const size_t n = std::min(size, sizeof(tail));
+  if (n == 0 || !f.seek(size - n) || f.read(tail, n) != static_cast<int>(n) || tail[n - 1] == '\n') return;
+  size_t end = n;
+  while (end > 0 && tail[end - 1] != '\n') end--;
+  if (end > 0 || n == size) f.truncate(size - n + end);  // after the last whole line
+  f.flush();
 }
 
 // The card of an A line, as it was after the answer:
@@ -336,6 +350,7 @@ bool Store::load() {
       presets_.push_back(p);
     }
     decks_.clear();
+    decks_.reserve(doc["decks"].as<JsonArrayConst>().size());  // one block: no copy of the list while it grows
     uint32_t first = 0;
     for (JsonObjectConst o : doc["decks"].as<JsonArrayConst>()) {
       Deck d;
@@ -383,6 +398,7 @@ bool Store::load() {
   // Never reuse a seq the log already holds (a U line names the seq it cancels),
   // even when state.json was lost or is older than the log. Its X lines hide decks.
   hidden_.assign(decks_.size(), false);
+  dropCutLine(LOG_PATH);
   seq_ = std::max(seq_, readLogs());
   hideEmptyParents();
   repairLastWrite();
@@ -394,10 +410,12 @@ void Store::repairLastWrite() {
   // note deletion; the undo of a deletion: its U line first). A power cut between the
   // two leaves cards.bin behind the log, and the add-on goes by the log: its last line
   // is done again here. Only after the reader went down inside a deck (the resume point
-  // is still set: leaving a deck clears it after its writes), and only in that deck.
+  // is still set: leaving a deck clears it after its writes), and only in that deck (a
+  // practice of all decks: in all of them). Practice writes only flags to the log.
   const Resume resume = resumePoint();
-  if (resume.deck < 0 || resume.practice || resume.exportId != exportId_ ||
-      static_cast<size_t>(resume.deck) >= decks_.size()) {
+  const bool allDecks = resume.practice && static_cast<size_t>(resume.deck) == ALL_DECKS;
+  if (resume.deck < 0 || resume.exportId != exportId_ ||
+      (!allDecks && static_cast<size_t>(resume.deck) >= decks_.size())) {
     return;
   }
   char line[400];
@@ -448,7 +466,8 @@ void Store::repairLastWrite() {
     default:
       return;
   }
-  for (const size_t d : subtree(static_cast<size_t>(resume.deck))) {
+  if (resume.practice && fix != Fix::Flag) return;
+  for (const size_t d : subtree(static_cast<size_t>(resume.deck))) {  // ALL_DECKS: every deck
     // What differs from the log: one card, or the cards of one note in this deck.
     std::vector<std::pair<uint32_t, CardRecord>> behind;
     bool seen = false;
@@ -1043,7 +1062,6 @@ bool Store::loadState() {
 bool Store::saveState() const {
   JsonDocument doc;
   doc["export_id"] = exportId_;
-  doc["fw"] = CROSSPOINT_VERSION;  // the add-on checks it when it syncs an SD card folder
   doc["seq"] = seq_;
   doc["day"] = todayDay_;
   if (!buriedNotes_.empty()) {
@@ -1205,12 +1223,6 @@ void formatInterval(const uint32_t secs, char* buf, const size_t len) {
   } else {
     snprintf(buf, len, "%.1fy", days / 365.0);
   }
-}
-
-void repairAfterRestart() {
-  if (Store::resumePoint().deck < 0) return;
-  std::unique_ptr<Store> store(new (std::nothrow) Store());
-  if (store) store->load();
 }
 
 }  // namespace anki
