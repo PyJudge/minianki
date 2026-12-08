@@ -50,7 +50,6 @@ MENU_NAME = "miniAnki"
 SD_DIR = "anki"
 DECKS_DIR = "decks"  # under SD_DIR: one folder per deck with cards, named by the deck id
 LAUNCHER = "Anki.x3anki"
-WIFI_MANIFEST = "wifi-manifest.json"  # beside the SD files of a Wi-Fi copy (wifi.py): the files sent, with their hashes
 # Under SD_DIR: the reader's firmware version, written by the reader when its Anki screen
 # opens (also when it cannot read the decks there): kept through every export.
 FIRMWARE_FILE = "firmware.txt"
@@ -71,8 +70,8 @@ _RE_FIRMWARE = re.compile(r"minianki(\d+)\.(\d+)\.(\d+)")
 
 
 def firmware_problem(version: str | None) -> str | None:
-    """Why a reader whose firmware reports `version` (/api/status "version", or state.json
-    "fw": "<CrossPoint>-minianki<x.y.z>-<commit>") cannot be synced by this add-on; None
+    """Why a reader whose firmware reports `version` (/api/status "version", or the first line
+    of /anki/firmware.txt: "<CrossPoint>-minianki<x.y.z>-<commit>") cannot be synced by this add-on; None
     when it can. Rule: the same major.minor as the add-on (the file layout changes with
     a minor version; firmware and add-on are released together)."""
     mine = addon_version()

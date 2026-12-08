@@ -270,11 +270,14 @@ class FakeWs(socketserver.StreamRequestHandler):
 
 
 def tree(root, under=""):
+    """The files under `root`, but the reader's own note of its firmware (anki/firmware.txt),
+    which no export holds and which stays on the reader."""
     out = {}
     for dp, _ds, fs in os.walk(os.path.join(root, under)):
         for f in fs:
             p = os.path.join(dp, f)
-            out[os.path.relpath(p, root)] = open(p, "rb").read()
+            if os.path.relpath(p, root) != os.path.join("anki", "firmware.txt"):
+                out[os.path.relpath(p, root)] = open(p, "rb").read()
     return out
 
 
@@ -664,8 +667,8 @@ def main() -> int:
           "a 1.0.x reader: its cards.bin is read too (the cards' notes, decks and flags), not its text")
     res, ch, exp, sent = sync(expect_reasons=True)
     check(ch.full and ch.reasons == ["the reader's export is in an older format"], f"1.0.x reader: {ch.reasons}")
-    check(sorted(os.listdir(anki)) == ["decks", "export.json", "state.json"],
-          f"the 1.0.x files left the reader: {sorted(os.listdir(anki))}")
+    check(sorted(os.listdir(anki)) == ["decks", "export.json", "firmware.txt", "state.json"],
+          f"the 1.0.x files left the reader, its firmware.txt stays: {sorted(os.listdir(anki))}")
     check("legacy-reviews.merged-feedfacefeedface-3.log" in os.listdir(os.path.join(state, "logs")),
           "its merged log is kept on the computer")
     check(loadable(sd)[0] == exp.export_id and tree(sd, "anki") == tree(staging, "anki"), "the reader has the new layout")

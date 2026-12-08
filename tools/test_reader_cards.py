@@ -2,7 +2,7 @@
 
 1. reviews.log is written before cards.bin. After a power cut between the two the reader
    writes the last logged change to cards.bin when it next starts: an answer, a flag, a
-   note deletion, the undo of a deletion. (A deck that does not change in Anki is never
+   note deletion, the undo of a deletion; also a flag set in practice. (A deck that does not change in Anki is never
    sent again, so nothing else would bring the two back in step.)
 2. The reader leaves its firmware version in /anki/firmware.txt whenever an export is on
    the card, also one it cannot read: the add-on, syncing the SD card folder, then knows
@@ -65,11 +65,11 @@ def flags_of(sd: str, did: int) -> dict[int, int]:
     return out
 
 
-def went_down_in(sd: str, deck_index: int, export_id: str | None) -> None:
+def went_down_in(sd: str, deck_index: int, export_id: str | None, practice: bool = False) -> None:
     """The reader's note of the deck it was studying (/.crosspoint/anki.json), as a power
     cut leaves it; None: as leaving the deck leaves it."""
     os.makedirs(os.path.join(sd, ".crosspoint"), exist_ok=True)
-    json.dump({"resume_deck": deck_index if export_id else -1, "resume_practice": False,
+    json.dump({"resume_deck": deck_index if export_id else -1, "resume_practice": practice,
                "resume_export": export_id or "", "resume_card": -1},
               open(os.path.join(sd, ".crosspoint", "anki.json"), "w"))
 
@@ -141,6 +141,15 @@ def main() -> int:
     went_down_in(sd, 0, eid)
     run(sd)
     check(all(flags_of(sd, did)[c] == 0 for c in both), "a last line cut short is not acted on", flags_of(sd, did))
+    check(open(log).read().endswith(f"U,{eid},8\n"), "and is removed: the next line is not joined to it",
+          open(log).read()[-60:])
+    # 1c. In practice (a finished deck studied again) only flags are logged; one is repaired too.
+    with open(log, "a") as f:
+        f.write(f"F,{eid},10,{single[2]},1,{int(time.time() * 1000)}\n")
+    went_down_in(sd, 0, eid, practice=True)
+    run(sd)
+    check(flags_of(sd, did)[single[2]] == fmt.FLAG_MARKED, "went down in practice: the logged flag is written",
+          flags_of(sd, did))
 
     # 2. The firmware note.
     note_path = os.path.join(sd, "anki", fmt.FIRMWARE_FILE)
@@ -150,12 +159,11 @@ def main() -> int:
     os.makedirs(os.path.join(old, "anki"))
     export = json.load(open(os.path.join(sd, "anki", "export.json")))
     json.dump({**export, "version": 4}, open(os.path.join(old, "anki", "export.json"), "w"))
-    json.dump({"export_id": eid, "fw": "2.1.0-minianki1.0.1-abc", "seq": 0, "day": export["today"], "decks": []},
+    json.dump({"export_id": eid, "seq": 0, "day": export["today"], "decks": []},
               open(os.path.join(old, "anki", "state.json"), "w"))
     screens = run(old)
     check("too old: sync again" in screens[-1], "an export of an older layout: the reader asks for a sync", screens[-1:])
-    check(checks.card_firmware(old) == version and json.load(open(os.path.join(old, "anki", "state.json")))["fw"] ==
-          "2.1.0-minianki1.0.1-abc", "and still leaves its version, which the add-on reads before the older mark in state.json",
+    check(checks.card_firmware(old) == version, "and still leaves its version in firmware.txt for the add-on",
           checks.card_firmware(old))
     empty = os.path.join(tmp, "empty-card")
     os.makedirs(os.path.join(empty, "anki"))

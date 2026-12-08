@@ -170,7 +170,8 @@ if mw is not None:
                 return
             _did(f"Connected to the {_dev()} ({host})")
             dev = Device(host)
-            dev.clock = st.get("time")  # its clock now (UTC seconds), checked as Anki's sync checks
+            # How far its clock is from this computer's, now (Anki's sync compares the clocks at once).
+            dev.clock = st["time"] - time.time() if isinstance(st.get("time"), (int, float)) else None
             then(dev, st.get("version") or "")
 
         def failed(e: Exception) -> None:

@@ -33,7 +33,7 @@ import urllib.request
 from . import fmt, fontgen, readerstate
 
 DEFAULT_HOST = "crosspoint.local"
-MANIFEST = fmt.WIFI_MANIFEST  # in the staging folder, beside the SD files: the files sent, with their hashes
+MANIFEST = "wifi-manifest.json"  # in the staging folder, beside the SD files: the files sent, with their hashes
 RETRIES = 3  # more tries of a request the network dropped, 2, 4 and 6 s apart
 
 
@@ -57,7 +57,7 @@ class Device:
         self.ws_port = ws_port  # the reader's WebSocket upload (CrossPointWebServer.h wsPort)
         self.notify = None  # notify(text): told when a request is tried again (push sets it)
         self.cancelled = None  # cancelled() -> bool: asked before a request is tried again
-        self.clock = None  # the reader's clock at /api/status (UTC seconds), None: not told
+        self.clock = None  # the reader's clock less this computer's at /api/status (seconds), None: not told
         self.host = host.strip().rstrip("/")
         self.base = "http://" + self.host
         self.timeout = timeout
@@ -119,7 +119,7 @@ class Device:
         except urllib.error.HTTPError as e:
             raise HttpError(f"{method} {path}: {e.code} {e.read().decode('utf-8', 'replace').strip()}") from e
         except http.client.HTTPException as e:  # e.g. IncompleteRead: the answer stopped short
-            raise CutShort(f"{method} {path}: the reader's answer was cut short ({e!r}). Sync again.") from e
+            raise CutShort(f"{method} {path}: the reader's answer was cut short ({e!r}).") from e
         except OSError as e:
             self._addr = None  # the reader may have joined again with another address
             raise WifiError(f"Cannot reach the reader at {self.base} ({e}). Open File Transfer on the reader and "
@@ -137,7 +137,7 @@ class Device:
             except (CutShort, ValueError):
                 # A long listing (thousands of images) cut short by a Wi-Fi drop: ask once more.
                 if attempt == 2:
-                    raise WifiError(f"The reader's list of {path} arrived cut short twice. Sync again.") from None
+                    raise WifiError(f"The reader's list of {path} arrived cut short twice.") from None
             except WifiError as e:
                 # Only "not found" means no folder (the reader answers [] for one anyway). Any
                 # other error must stop the sync: taken as "nothing there", it would replace the

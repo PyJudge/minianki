@@ -1,13 +1,13 @@
 """Merge the reader's reviews.log into the collection (docs/DESIGN.md section 6).
 
-Anki's own sync rule, with the reader's state at the last sync (readerstate.py)
-standing for "the last sync":
-1. a review is new when Anki's history does not hold its id (the answer time in
-   ms); only new reviews are added, counted for today, bury siblings;
-2. card not changed in Anki (Anki's card is the reader's state at the last sync)
-   -> the reader's state;
-3. card changed on both sides -> the side with the later modification time wins whole;
-4. notes deleted on the reader are deleted in Anki after their reviews are added.
+Anki's own sync, one way (the reader's records always reach Anki), with the reader's
+state at the last sync (readerstate.py) standing for "the last sync":
+1. reviews are added as Anki adds revlog rows (INSERT OR IGNORE: an id already there is
+   skipped);
+2. a card the reader changed wins whole unless Anki changed it too, later
+   (chunks.rs add_or_update_card_if_newer; "changed in Anki": a new mod or flag colour);
+3. today's counts: the deck changed later gives them (changes.rs merge_decks);
+4. siblings the reader buried, and notes it deleted (a deletion wins), follow.
 Nothing is recorded in the collection. Then exporter.compare() tells which decks
 Anki has something new for.
 """
@@ -333,16 +333,22 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None, readd: list[
     not_merged = set(log.other_export) | set(_drop_deleted_decks(col, log, st, export))
     reader_today = readerstate.reader_today(sd_root, log.export_id or (export or {}).get("export_id"))
     if st is not None:
-        st["today"] = reader_today  # what the reader hides today, for the comparisons below
+        st["today"] = reader_today  # what the reader hides today: its buried siblings
     view = readerstate.View(st, col.sched.today) if st is not None else None
 
     # The answers to merge: the reader's log, after those of kept logs the collection lost.
+    # All the reader recorded comes back: answers, flags and note deletions.
     answers: list[LogEntry] = []
+    old_flags: dict[int, FlagEntry] = {}
+    old_deletes: list[DeleteEntry] = []
     for path in readd:
         with open(path, encoding="utf-8", errors="replace") as f:
-            for e in read_log(f.read()).answers:
-                e.based = False
-                answers.append(e)
+            kept = read_log(f.read())
+        for e in kept.answers:
+            e.based = False
+            answers.append(e)
+        old_flags.update({fe.cid: fe for fe in kept.flags})
+        old_deletes += kept.deletes
     answers += log.answers
     have = _in_history(col, [e.answered_ms for e in answers])
     by_card: dict[int, list[LogEntry]] = {}
@@ -359,13 +365,15 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None, readd: list[
     if view is not None:
         last_flag = {cid: fe for cid, fe in last_flag.items()
                      if str(cid) not in view.cards or bool(view.cards[str(cid)]["flag"]) != fe.marked}
+    # A kept log's flag that Anki lost with the rollback.
+    for cid, fe in old_flags.items():
+        anki_flag = col.db.scalar("select flags & 7 from cards where id = ?", cid)
+        if cid not in last_flag and anki_flag is not None and bool(anki_flag) != fe.marked:
+            last_flag[cid] = fe
 
-    # Anki's sync rule (rslib/src/sync/collection/chunks.rs, apply_chunk): review
-    # history is joined; a card changed on one side only takes that side's state;
-    # a card changed on both sides takes the whole card with the later modification
-    # time. "Changed in Anki" = Anki's card is not the reader's card of the last
-    # sync (schedule, flag, deck, buried). On the reader only an answer sets the
-    # card's time.
+    # Anki's sync rule (rslib/src/sync/collection/chunks.rs): review history is joined;
+    # a card the reader changed takes the reader's card unless Anki's changed later
+    # (_reader_wins). On the reader only an answer sets the card's time.
     plan: list[_Planned] = []
     for cid in list(by_card) + [c for c in last_flag if c not in by_card]:
         ents = sorted(by_card.get(cid, []), key=lambda e: e.answered_ms)
@@ -380,10 +388,14 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None, readd: list[
             continue
         card = col.get_card(cid)
         known = view.cards.get(str(cid)) if view is not None else None
-        if view is not None and known is None and not any(not e.based for e in ents):
-            raise RuntimeError(f"Card {cid} is not part of export {log.export_id}.")
-        # A flag-only change on the reader keeps the card's time (Anki's flags do too).
-        reader_mtime = max(e.answered_ms for e in ents) // 1000 if ents else (known or {}).get("mod") or 0
+        # A flag-only change on the reader keeps the card's time (Anki's flags do too). A flag
+        # added again from a kept log (Anki rolled back) counts at the time it was set.
+        if ents:
+            reader_mtime = max(e.answered_ms for e in ents) // 1000
+        elif fe is not None and fe is old_flags.get(cid) and fe.ms:
+            reader_mtime = fe.ms // 1000
+        else:
+            reader_mtime = (known or {}).get("mod") or 0
         leeched = any(e.revlog[4] for e in ents)  # a note change in Anki: tagged whichever card wins
         if _reader_wins(known, card, reader_mtime):
             # The reader's whole card wins, as in Anki's sync: its schedule, flag, deck (the
@@ -401,25 +413,20 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None, readd: list[
             p = _Planned(cid, "history", rows, leeched)
         plan.append(p)
 
-    # Notes deleted on the reader. A deletion wins over changes made in Anki, as a
-    # grave does in Anki's sync; only notes with a card in this export are touched.
+    # Notes deleted on the reader (this export's lines: the log keeps another export's
+    # apart). A deletion wins over changes made in Anki, as a grave does in Anki's sync,
+    # also over a note a rollback brought back.
     delete_nids: list[int] = []
-    for de in log.deletes:
-        if de.nid in delete_nids:
-            continue
-        cids = col.db.list("select id from cards where nid = ?", de.nid)
-        if not cids:  # already gone in Anki: nothing to do
-            continue
-        if view is not None and not any(c["nid"] == de.nid for c in view.cards.values()):
-            raise RuntimeError(f"Note {de.nid} is not part of export {log.export_id}.")
-        delete_nids.append(de.nid)
+    for de in old_deletes + log.deletes:
+        if de.nid not in delete_nids and col.db.scalar("select 1 from cards where nid = ?", de.nid):
+            delete_nids.append(de.nid)
 
     legacy = col.get_config(LEGACY_CONFIG_KEY, None) is not None
     if before_write is not None and (plan or delete_nids):
         before_write()
     try:
         _write(col, plan, delete_nids, rep, view, by_card)
-        rep.studied_today = _take_deck_counts(col, export or {}, reader_today, by_card)
+        rep.studied_today = _take_deck_counts(col, export or {}, reader_today, by_card, (st or {}).get("cards", {}))
         if legacy:  # nothing is recorded in the collection any more
             col.remove_config(LEGACY_CONFIG_KEY)
     except Exception as e:
@@ -444,7 +451,8 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None, readd: list[
     return rep
 
 
-def _take_deck_counts(col, export: dict, reader_today: dict, by_card: dict[int, list[LogEntry]]) -> int:
+def _take_deck_counts(col, export: dict, reader_today: dict, by_card: dict[int, list[LogEntry]],
+                      cards: dict) -> int:
     """Today's counts, by Anki's sync rule for decks (rslib sync/collection/changes.rs
     merge_decks): a deck changed on both sides is taken whole from the later one. The
     reader changes a deck when it counts an answer in it or a subdeck (it counts the deck
@@ -457,8 +465,10 @@ def _take_deck_counts(col, export: dict, reader_today: dict, by_card: dict[int, 
     where = {d.get("id"): i for i, d in enumerate(export.get("decks", [])) if i < len(counts)}
     changed: dict[int, int] = {}  # deck -> the reader's last answer counted in it (s)
     for cid, ents in by_card.items():
-        home = col.db.scalar("select case when odid then odid else did end from cards where id = ?", cid)
-        if home is None:
+        # The deck the reader counted the answer in: its own (the reader never moves a card).
+        home = (cards.get(str(cid)) or {}).get("did") or col.db.scalar(
+            "select case when odid then odid else did end from cards where id = ?", cid)
+        if home is None or not col.decks.get(home, default=False):
             continue
         at = max(e.answered_ms for e in ents) // 1000
         for did in [home] + [d["id"] for d in col.decks.parents(home)]:
@@ -498,16 +508,12 @@ def _siblings_to_bury(view, by_card: dict[int, list[LogEntry]], col, skip_notes:
     return out
 
 
-def _synced(view, cid: int, col, flag: bool = True) -> None:
-    """Anki's card now holds the reader's change: the time (and, `flag`, the flag) the next
-    merge compares with (_changed_in_anki). A sibling buried for the reader keeps Anki's
-    flag, which the reader does not have yet: its flag is left to the export's comparison."""
+def _synced(view, cid: int, col) -> None:
+    """Anki's card now holds the reader's card: the time and flag the next merge compares
+    with (_changed_in_anki)."""
     known = view.cards.get(str(cid)) if view is not None else None
     if known is not None:
-        mod, colour = col.db.first("select mod, flags & 7 from cards where id = ?", cid)
-        known["mod"] = mod
-        if flag:
-            known["flag"] = colour
+        known["mod"], known["flag"] = col.db.first("select mod, flags & 7 from cards where id = ?", cid)
 
 
 def _write(col, plan, delete_nids, rep, view, by_card) -> None:
@@ -560,11 +566,22 @@ def _write(col, plan, delete_nids, rep, view, by_card) -> None:
     buried = 0
     for sid, at in _siblings_to_bury(view, by_card, col, set(delete_nids)).items():
         known = view.cards.get(str(sid)) if view is not None else None
-        if not _reader_wins(known, col.get_card(sid), at):
+        card = col.get_card(sid)
+        if not _reader_wins(known, card, at):
             continue
+        if known is not None:
+            # The reader's whole card goes in, as Anki's sync writes it: its schedule, deck
+            # and flag, buried. A change Anki made to it before that answer is replaced.
+            fmt.apply_akcard_to_card(readerstate.record(known), card)
+            deck = col.decks.get(known["did"], default=False)
+            if deck and not deck.get("dyn") and not card.odid:
+                card.did = known["did"]
+            col.update_card(card, skip_undo_entry=True)
+            if card.user_flag() != known["flag"]:
+                col.set_user_flag_for_cards(known["flag"], [sid])
         col.sched.bury_cards([sid], manual=False)
         col.db.execute("update cards set mod = ? where id = ?", at, sid)  # buried at the answer, as in Anki
-        _synced(view, sid, col, flag=False)
+        _synced(view, sid, col)
         buried += 1
     if buried:
         rep.notes.append(f"{buried} sibling cards of notes answered on the reader today are buried until "

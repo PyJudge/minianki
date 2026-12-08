@@ -3,8 +3,8 @@
 1. the reader's files: export.json holds nothing of today, state.json all of it;
 2. only the decks that changed are made again; the others' folders, practice progress
    and buried notes stay;
-3. checks before anything changes: firmware version, the reader's day against Anki's
-   (time zone), unreadable files;
+3. checks before anything changes: firmware version, the reader's clock over Wi-Fi
+   (as Anki: 5 minutes), unreadable files; another time zone is no question;
 4. reviews the collection lost (rolled back) are found in the kept logs and added
    again, or declined once;
 5. logs and backups are kept to a number;
@@ -236,25 +236,11 @@ def main() -> int:
     s = Setup()
     reader = Reader(s.sd)
     reader.answer(s.cids[0], 3, int(time.time() * 1000))
-    reader.write()  # state.json: fw = this version, one new card today
+    reader.write()  # firmware.txt: this version, one new card today
     checks.before_sync(s.col, s.sd, s.state)
-    check(True, "SD card folder with this firmware's mark: goes on")
+    check(True, "SD card folder with this firmware's firmware.txt: goes on")
     st = read(s.sd, "state.json")
-    json.dump({**st, "fw": "2.1.0-minianki1.0.1-abc"}, open(os.path.join(s.sd, "anki", "state.json"), "w"))
-    try:
-        checks.before_sync(s.col, s.sd, s.state)
-        check(False, "SD card folder with an older firmware's mark did not stop")
-    except checks.StopSync as e:
-        check("firmware" in str(e), "SD card folder: the firmware's mark in state.json is checked", e)
-    # The reader's own note of its firmware (anki/firmware.txt, written also when it cannot
-    # read the decks) comes before the mark in state.json, which a reader that could not
-    # read the decks never renews.
     note_path = os.path.join(s.sd, "anki", fmt.FIRMWARE_FILE)
-    open(note_path, "w").write(FIRMWARE)
-    check(checks.card_firmware(s.sd) == FIRMWARE, "firmware.txt is read before state.json's mark", checks.card_firmware(s.sd))
-    checks.before_sync(s.col, s.sd, s.state)
-    check(True, "an older mark in state.json, this firmware in firmware.txt: goes on")
-    json.dump(st, open(os.path.join(s.sd, "anki", "state.json"), "w"))
     open(note_path, "w").write("2.1.0-minianki1.0.1-abc\n")
     try:
         checks.before_sync(s.col, s.sd, s.state)
@@ -262,10 +248,9 @@ def main() -> int:
     except checks.StopSync as e:
         check("firmware 1.0.1" in str(e), "firmware.txt with an older firmware stops the sync", e)
     os.remove(note_path)
-    check(checks.card_firmware(s.sd) == FIRMWARE, "without firmware.txt: the mark in state.json")
-    json.dump({k: v for k, v in st.items() if k != "fw"}, open(os.path.join(s.sd, "anki", "state.json"), "w"))
     checks.before_sync(s.col, s.sd, s.state)
-    check(checks.card_firmware(s.sd) is None, "SD card folder without a mark: only the files are checked")
+    check(checks.card_firmware(s.sd) is None, "SD card folder without firmware.txt: only the files are checked")
+    open(note_path, "w").write(FIRMWARE + "\n")
     other = Setup()
     open(os.path.join(other.sd, "anki", fmt.FIRMWARE_FILE), "w").write(FIRMWARE)
     other.export()
@@ -277,13 +262,12 @@ def main() -> int:
     checks.before_sync(s.col, s.sd, s.state)
     check(s.col.db.scalar("select count() from revlog") == 0 and os.path.exists(os.path.join(s.sd, "anki", "reviews.log")),
           "another day on the reader: the checks pass, nothing merged yet")
-    for off, allowed in ((200, True), (400, False), (-int(time.time()), False)):
+    for off, allowed in ((200, True), (-200, True), (400, False), (-int(time.time()), False)):
         try:
-            checks.before_sync(s.col, s.sd, s.state, FIRMWARE, reader_time=int(time.time()) + off)
+            checks.before_sync(s.col, s.sd, s.state, FIRMWARE, clock_offset=off)
             check(allowed, f"Wi-Fi: the reader's clock {off} s off: goes on (refused only past 5 minutes, as Anki)")
         except checks.StopSync as e:
             check(not allowed and "clock is not set" in str(e), f"Wi-Fi: the reader's clock {off} s off: refused", e)
-    check(True, "nothing counted today: the day is not judged")
     # Unreadable files.
     open(os.path.join(s.sd, "anki", "state.json"), "w").write("{cut")
     checks.before_sync(s.col, s.sd, s.state)
@@ -338,6 +322,36 @@ def main() -> int:
     s.merge()
     why = s.why()
     check(any("cards added or changed" in w for w in why), "declined: Anki's (older) state goes to the reader", why)
+
+    # 4b. Everything the reader recorded comes back after a rollback: its answers, the notes it
+    # deleted and its flags. A log still on the reader (its send stopped) never blocks the sync.
+    for still_on_reader in (False, True):
+        s = Setup()
+        s.col.close()
+        shutil.copy(os.path.join(s.tmp, "c.anki2"), os.path.join(s.tmp, "before.anki2"))
+        s.col = Collection(os.path.join(s.tmp, "c.anki2"))
+        gone_nid, flagged = s.col.get_card(s.cids[2]).nid, s.cids[1]
+        s.reader_answers([s.cids[0]], extra=f"D,{{id}},{{seq}},{gone_nid},{int(time.time() * 1000)}\n")
+        s.reader_answers([], extra=f"F,{{id}},{{seq}},{flagged},1,{int(time.time() * 1000)}\n")
+        s.merge()
+        if not still_on_reader:
+            exporter.finish_sync(s.sd)
+        s.col.close()
+        shutil.copy(os.path.join(s.tmp, "before.anki2"), os.path.join(s.tmp, "c.anki2"))
+        s.col = Collection(os.path.join(s.tmp, "c.anki2"))
+        n, paths = missing_reviews(s.col, s.state)
+        where = "the log still on the reader" if still_on_reader else "the log taken off the reader"
+        rep = s.merge(readd=paths)
+        check(n == 1 and rep.readded == 1 and not s.col.db.scalar("select 1 from notes where id = ?", gone_nid)
+              and s.col.get_card(flagged).user_flag() == 1,
+              f"rolled back, {where}, added again: the answer, the note deletion and the flag are back", rep)
+        if still_on_reader:
+            s.col.close()
+            shutil.copy(os.path.join(s.tmp, "before.anki2"), os.path.join(s.tmp, "c.anki2"))
+            s.col = Collection(os.path.join(s.tmp, "c.anki2"))
+            s.merge()  # "Don't add": the log on the reader still merges, its deletion again
+            check(not s.col.db.scalar("select 1 from notes where id = ?", gone_nid),
+                  "rolled back again, not added: the reader's log merges, its note deletion wins again")
 
     # 5. Logs and backups are kept to a number.
     s = Setup()

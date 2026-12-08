@@ -117,8 +117,10 @@ class Reader:
         self.counted = []
         if bury:
             state["buried"] = sorted(set(state.get("buried", [])) | {nid * 8 + kinds for nid, kinds in bury})
-        state.update(seq=self.seq, fw=FIRMWARE)
+        state["seq"] = self.seq
         json.dump(state, open(path, "w"))
+        with open(os.path.join(self.sd, "anki", fmt.FIRMWARE_FILE), "w") as f:
+            f.write(FIRMWARE + "\n")
 
 
 def _set_flags(path: str, offset: int, on: int = 0, off: int = 0) -> None:

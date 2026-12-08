@@ -170,16 +170,16 @@ class View:
             return self.deck_day.get(c["did"], -1) >= self.today
         return bool(self.buried.get(c["nid"], 0) & BURY_KIND.get(a.queue, 0))
 
-    def same(self, c: dict, anki, anki_flag: int, anki_did: int, burying: bool = True) -> bool:
+    def same(self, c: dict, anki, anki_flag: int, anki_did: int) -> bool:
         """The reader's card `c` and Anki's card (`anki`: fmt.reader_card) are the same:
-        schedule, flag on or off, deck, and (`burying`) whether it is hidden today.
-        Burying is compared only for a card that could be shown today."""
+        schedule, flag on or off, deck, and whether it is hidden today. Burying is compared
+        only for a card that could be shown today."""
         a = record(c)
         if not fmt.same_schedule(a, anki) or bool(c["flag"]) != bool(anki_flag) or c["did"] != anki_did:
             return False
         q = fmt.restored_queue(anki)
         shown_today = q in (0, 1) or (q in (2, 3) and anki.due <= self.today)
-        return not burying or not shown_today or self.hidden(c, a) == (anki.queue in (-2, -3))
+        return not shown_today or self.hidden(c, a) == (anki.queue in (-2, -3))
 
 
 # --- exports of miniAnki 1.0.x ------------------------------------------------

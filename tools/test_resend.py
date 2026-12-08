@@ -481,21 +481,26 @@ def main() -> int:
     check(any("notes or note types" in w for w in why), "Anki's note edit not hidden by the leech tag", why)
 
     # 21. Second review round (2026-12-08).
-    # A sibling buried by the merge after Anki changed it: the change still goes out.
+    # A sibling buried by the reader's answer after Anki changed it (a new position, a flag;
+    # neither later than the answer): as in Anki's sync the reader's card wins whole, so
+    # Anki's change is replaced and there is nothing to send.
     s = two_sided(bury_new=True)
+    due = s.col.get_card(s.cids[1]).due
     s.col.sched.reposition_new_cards([s.cids[1]], starting_from=1000, step_size=1, randomize=False,
                                      shift_existing=False)
     s.reader_answers([s.cids[0]], bury=[(s.nid(s.cids[0]), 1)])
     s.merge()
     why = s.why()
-    check(s.col.get_card(s.cids[1]).queue == -2 and any("cards added or changed" in w for w in why),
-          "sibling repositioned in Anki, then buried: still sent", why)
+    card = s.col.get_card(s.cids[1])
+    check(card.queue == -2 and card.due == due and why == [],
+          "sibling repositioned in Anki, then buried by the reader: the reader's card, nothing to send", (card.due, why))
     s = two_sided(bury_new=True)
     s.col.set_user_flag_for_cards(3, [s.cids[1]])
     s.reader_answers([s.cids[0]], bury=[(s.nid(s.cids[0]), 1)])
     s.merge()
     why = s.why()
-    check(why == ["1 card flags changed in Anki"], "sibling flagged in Anki, then buried: still sent", why)
+    check(s.col.get_card(s.cids[1]).user_flag() == 0 and s.col.get_card(s.cids[1]).queue == -2 and why == [],
+          "sibling flagged in Anki, then buried by the reader: the reader's card, nothing to send", why)
 
     # Only a flag changed on the reader: the schedule is left alone. Here the sibling the
     # merge buried yesterday was unburied by Anki at the day rollover (which leaves mod

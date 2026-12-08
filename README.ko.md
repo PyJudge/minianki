@@ -18,7 +18,7 @@ miniAnki는 Xteink 리더기(X3, X4, X4 Classic, X4 Pro)에서 Anki 덱을 공�
   복습 간격은 Anki 엔진과 대조해 검증했고, 하루 한도와 카드 순서도 Anki 규칙을 따릅니다.
 - **안전한 동기화.** Anki 동기화와 같은 규칙으로 기록을 합치고, 합치기 전에 컬렉션을 백업합니다.
   이후 AnkiWeb 동기화에도 영향이 없습니다.
-- **바뀐 것만 보냅니다.** 첫 동기화 뒤에는 바뀐 덱만 리더기로 다시 보냅니다. 애드온이 리더기 덱의 백업을
+- **바뀐 것만 보냅니다.** 첫 동기화 뒤에는 바뀐 덱만 리더기로 다시 보냅니다. 부가 기능이 리더기 덱의 백업을
   남기며, `Tools > miniAnki: Restore the reader from a backup...`로 되돌릴 수 있습니다.
 
 <p align="center"><img src="docs/media/sync.gif" alt="Anki와 동기화하는 모습" width="640"></p>

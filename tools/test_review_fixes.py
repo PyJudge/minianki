@@ -7,13 +7,12 @@
  7. a learning step kept in days is a day-learn answer (the revlog holds it as days);
  8. answers of a log added again, then today's answers of the same card: today's start
     from the reader's state at the last sync;
- 9. the time zone check counts days by local dates (a 25-hour day is one day);
+ 9. a day starts at the rollover hour by local dates (a 25-hour day is one day);
 10. the flag colour survives a merge the reader's card wins;
 11. an image replaced under the same name, size and time is converted anew;
 12. keep_logs = 0 keeps no log;
 23. state.json is written with room for what the reader adds;
-27. a card studied on the reader and in Anki the same day counts once as a new card
-    and once as a review.
+27. today's counts: the deck changed later gives them, as Anki's sync (merge_decks).
 
     QT_QPA_PLATFORM=offscreen python tools/test_review_fixes.py      (Anki oracle venv)
 """
@@ -34,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_merge import Reader, reader_cards  # noqa: E402
 from test_resend import Setup  # noqa: E402
-from x4proanki import checks, exporter, fmt, merger, readerstate  # noqa: E402
+from x4proanki import exporter, fmt, merger, readerstate  # noqa: E402
 from x4proanki.exporter import compare, export_decks  # noqa: E402
 from x4proanki.merger import missing_reviews, read_log  # noqa: E402
 
@@ -551,7 +550,6 @@ def main() -> int:
     tz, zone = os.environ.get("TZ"), ZoneInfo("America/New_York")
     os.environ["TZ"] = "America/New_York"
     time.tzset()
-    real_time = checks.time.time
     try:
         col = types.SimpleNamespace(get_config=lambda key, default=None: 4)
         # R6. The day's start in the last hours of a 25-hour day (the clocks are back already,
@@ -569,7 +567,6 @@ def main() -> int:
               "23-hour day: it began 23 hours before it ends", start(2026, 3, 8, 3, 30) - short_day)
         check(start(2026, 11, 1, 12, 0) == datetime(2026, 11, 1, 4, 0, tzinfo=zone).timestamp(), "a day of 24 hours")
     finally:
-        checks.time.time = real_time
         os.environ.pop("TZ") if tz is None else os.environ.update(TZ=tz)
         time.tzset()
 

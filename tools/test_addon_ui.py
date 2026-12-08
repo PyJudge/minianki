@@ -10,7 +10,7 @@ window (aqt) around a real collection and test_wifi.py's stand-in reader:
 - one installed add-on syncs an X3 and an X4 Pro in turn (the Device setting), and stops
   before reading anything when the reader on Wi-Fi is another model than the setting;
 - before changing anything it stops on a reader whose firmware is another version, and
-  asks on a reader whose clock counts another day; reviews the collection lost are
+  refuses a reader whose clock is off now (Wi-Fi), merges one in another time zone; reviews the collection lost are
   offered again (add, do not add, or cancel the sync); "Restore the reader from a
   backup" puts an earlier export back, also after its send died part-way;
 - Esc cancels converting and sending; a send that stopped is finished by the next sync;
@@ -676,7 +676,7 @@ def main() -> int:
     written = json.load(open(os.path.join(card, "anki", "export.json")))
     check(not warnings and infos and "written to the SD card" in infos[0]
           and [d["name"] for d in written["decks"]] == ["W renamed"]
-          and sorted(os.listdir(os.path.join(card, "anki"))) == ["decks", "export.json", "state.json"],
+          and sorted(os.listdir(os.path.join(card, "anki"))) == ["decks", "export.json", "firmware.txt", "state.json"],
           f"Yes: the decks are written anew {warnings} {infos[:1]}")
     addon._pick_target = lambda *a: "wifi"
 

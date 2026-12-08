@@ -123,7 +123,9 @@ def main() -> int:
     check(not any("already gone" in n for n in res.notes), f"a note already gone in Anki is just skipped ({res.notes})")
     col.close()
 
-    # 4. A note that is not in the export is never deleted.
+    # 4. As in Anki's sync, a deletion on the reader wins also for a note that is no longer
+    # in the export (moved out of the exported decks in Anki, or deleted on the reader
+    # before a rollback brought its log back).
     col, did, cids, sd, state, reader = fresh()
     m = col.models.by_name("Basic")
     other = col.new_note(m)
@@ -131,12 +133,9 @@ def main() -> int:
     col.add_note(other, col.decks.id("Other"))
     reader.delete(other.id, now)
     reader.write()
-    try:
-        merge_log(col, sd, state)
-        check(False, "a note outside the export was deleted")
-    except Exception as e:  # noqa: BLE001
-        check("not part of export" in str(e), f"refused: {e}")
-    check(col.db.scalar("select 1 from notes where id = ?", other.id) == 1, "outside note kept")
+    res = merge_log(col, sd, state)
+    check(res.notes_deleted == 1 and not col.db.scalar("select 1 from notes where id = ?", other.id),
+          f"a note outside the export deleted on the reader is deleted ({res})")
     col.close()
 
     # 5. A record type from newer firmware stops the merge instead of being dropped.

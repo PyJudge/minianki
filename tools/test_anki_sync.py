@@ -87,12 +87,15 @@ def answer(col, cid: int) -> None:
                                                  rating=CardAnswer.GOOD))
 
 
-def base_collection(path: str, bury_new: bool) -> tuple[list[int], int]:
-    """Deck T: two notes with two cards each (siblings), one card of each a review due today."""
+def base_collection(path: str, bury_new: bool, bury_rev: bool = False) -> tuple[list[int], int]:
+    """Deck T: two notes with two cards each (siblings), cards 2 and 3 (the second note)
+    reviews due today; deck O, empty, for cards moved in Anki."""
     col = Collection(path)
     did = col.decks.id("T")
+    col.decks.id("O")
     conf = col.decks.config_dict_for_deck_id(did)
     conf["new"]["bury"] = bury_new
+    conf["rev"]["bury"] = bury_rev
     col.decks.update_config(conf)
     m = col.models.by_name("Basic (and reversed card)")
     for i in range(2):
@@ -100,21 +103,22 @@ def base_collection(path: str, bury_new: bool) -> tuple[list[int], int]:
         n["Front"], n["Back"] = f"f{i}", f"b{i}"
         col.add_note(n, did)
     cids = sorted(col.find_cards('"deck:T"'))
-    col.db.execute("update cards set type = 2, queue = 2, due = ?, ivl = 5, factor = 2500, reps = 3 where id = ?",
-                   col.sched.today, cids[2])
+    col.db.execute("update cards set type = 2, queue = 2, due = ?, ivl = 5, factor = 2500, reps = 3 where id in (?, ?)",
+                   col.sched.today, cids[2], cids[3])
     col.close()
     return cids, did
 
 
-def run(name: str, actions: list[tuple], bury_new: bool = False) -> None:
+def run(name: str, actions: list[tuple], bury_new: bool = False, bury_rev: bool = False) -> None:
     """`actions`, in time order, each on the card at that place of the deck's sorted card ids:
     ("reader", i, bury kinds), ("reader_flag", i, on), ("reader_delete", i) (its note),
-    ("anki", i), ("anki_flag", i, colour), ("anki_unbury", i), ("anki_bury", i), ("anki_edit", i)."""
+    ("anki", i), ("anki_flag", i, colour), ("anki_unbury", i), ("anki_bury", i), ("anki_edit", i),
+    ("anki_move", i) (to deck O), ("anki_delete", i) (its note)."""
     tmp = tempfile.mkdtemp(prefix="ankisync-")
     server = Server(os.path.join(tmp, "server"))
     try:
         base = os.path.join(tmp, "base.anki2")
-        cids, did = base_collection(base, bury_new)
+        cids, did = base_collection(base, bury_new, bury_rev)
         for n in ("a1", "a2"):
             shutil.copy(base, os.path.join(tmp, n + ".anki2"))
         a1, a2 = Collection(os.path.join(tmp, "a1.anki2")), Collection(os.path.join(tmp, "a2.anki2"))
@@ -147,6 +151,12 @@ def run(name: str, actions: list[tuple], bury_new: bool = False) -> None:
                     note = col.get_card(cid).note()
                     note["Back"] = "edited in Anki"
                     col.update_note(note)
+            elif kind == "anki_move":
+                for col in (a1, a2):
+                    col.set_deck([cid], col.decks.id("O"))
+            elif kind == "anki_delete":
+                for col in (a1, a2):
+                    col.remove_notes([col.get_card(cid).nid])
             elif kind == "anki":
                 answer(a1, cid)
                 answer(a2, cid)
@@ -170,8 +180,8 @@ def run(name: str, actions: list[tuple], bury_new: bool = False) -> None:
             return (c.type, c.queue, c.due, c.ivl, c.factor, c.reps, c.lapses, c.flags & 7)
 
         def counts(col):
-            d = col.decks.get(did)
-            return tuple(d[k][1] if d[k][0] == col.sched.today else 0 for k in ("newToday", "revToday"))
+            return [tuple(d[k][1] if d[k][0] == col.sched.today else 0 for k in ("newToday", "revToday"))
+                    for d in (col.decks.get(did), col.decks.get(col.decks.id("O")))]
 
         alive = [(a1.db.scalar("select 1 from cards where id = ?", c), a2.db.scalar("select 1 from cards where id = ?", c))
                  for c in cids]
@@ -182,7 +192,7 @@ def run(name: str, actions: list[tuple], bury_new: bool = False) -> None:
         hist = [(a1.db.scalar("select count() from revlog where cid = ?", c),
                  a2.db.scalar("select count() from revlog where cid = ?", c)) for c in cids]
         check(all(x == y for x, y in hist), f"{name}: the review history", hist)
-        check(counts(a1) == counts(a2), f"{name}: today's counts (new, review)", (counts(a1), counts(a2)))
+        check(counts(a1) == counts(a2), f"{name}: today's counts (new, review) of T and O", (counts(a1), counts(a2)))
         for col in (a1, a2, b):
             col.close()
     finally:
@@ -202,6 +212,12 @@ def main() -> int:
     run("buried by hand in Anki after the reader's answer", [("reader", 2, 0), ("anki_bury", 2)])
     run("a flag set on the reader", [("reader_flag", 0, True)])
     run("Anki's flag colour against the reader's flag cleared", [("anki_flag", 0, 4), ("reader_flag", 0, False)])
+    run("the reader answers, then Anki moves that card to another deck", [("reader", 2, 0), ("anki_move", 2)])
+    run("the reader answers, then Anki deletes that note", [("reader", 2, 0), ("anki_delete", 2)])
+    run("Anki answers a sibling, then the reader's answer buries it",
+        [("anki", 3, 0), ("reader", 2, 2)], bury_rev=True)
+    run("Anki flags a sibling, then the reader's answer buries it",
+        [("anki_flag", 1, 3), ("reader", 0, 1)], bury_new=True)
     run("a note deleted on the reader", [("reader", 0, 0), ("reader_delete", 2)])
     run("a note deleted on the reader, edited in Anki afterwards", [("reader_delete", 2), ("anki_edit", 2)])
     print("PASS" if ok else "FAIL")

@@ -12,18 +12,17 @@
 6. 중복은 복습 번호(답한 시각 ms = revlog id)로 거른다. `seq`는 쓰지 않는다.
 
 ## 동기화 순서
-1. 기기 읽기: `export.json`, `reviews.log`, `state.json`(Wi-Fi는 이 셋만 받음). 기기에 남은 옛 합친 로그는 컴퓨터로 옮긴다.
+1. 기기 읽기: `export.json`, `reviews.log`, `state.json`(Wi-Fi는 이 셋. 1.0.x 기기에서는 옛 합친 로그와 `cards.bin`도 받음). 기기에 남은 옛 합친 로그는 컴퓨터로 옮긴다.
 2. 바꾸기 전 확인 — 걸리면 알리고 멈춘다(아무것도 바꾸지 않음):
    - 다른 컬렉션의 덱(지금처럼 물음)
    - 기기 파일을 읽을 수 없음
    - 기기 펌웨어 버전이 이 애드온과 맞지 않음(Wi-Fi: `/api/status` `version`)
-   - Wi-Fi: 기기 시계가 5분 넘게 다름(Anki 규칙: 묻지 않고 거부. 기록은 기기에 남음)
-     공부 수가 모두 0이면 판단하지 않음. 다른 컬렉션의 덱이면 묻지 않음)
+   - Wi-Fi: 기기 시계가 5분 넘게 다름(Anki 규칙: 묻지 않고 거부. 기록은 기기에 남음. SD 폴더는 확인하지 않음)
 3. 컬렉션 되돌림: 컴퓨터에 남은 이 내보내기의 로그에 Anki에 없는 복습이 있으면 창을 띄운다.
-   "기기에서 합쳤던 복습 N개가 Anki에 없습니다(백업 복원이나 AnkiWeb 다운로드?). 다시 넣을까요?"
+   "기기에서 합쳤던 복습 N개가 Anki에 없습니다(백업 복원이나 AnkiWeb 다운로드?). 다시 넣을까요?" 다시 넣으면 그 로그의 답·깃발·노트 삭제를 모두 넣음.
    단추 셋: [Add again] [Don't add] [Cancel]. Cancel·Esc·창 닫기는 아무것도 바꾸지 않고 동기화를 멈춤.
 4. 합치기(쓰기 직전 백업. miniAnki가 만든 백업 최근 30개 보관, 설정 `keep_backups`):
-   새 복습만 넣음(복습 번호로 거름). "Anki에서 바뀌었나"는 Anki 카드와 지난 동기화 때 기기 상태를 직접 비교.
+   새 복습만 넣음(복습 번호로 거름). "Anki에서 바뀌었나"는 Anki의 동기화 표시와 같은 뜻: 지난 동기화 뒤 카드 시각(mod)이나 깃발 색이 바뀜.
    둘 다 바뀌었으면 늦은 쪽이 통째로 이김(Anki 동기화 규칙 그대로). 오늘 공부 수는 Anki의 덱 규칙(덱을 늦게 바꾼
    쪽의 수), 형제 묻기는 기기가 실제로 묻은 목록대로. 노트 삭제는 새 기록에 대해서만.
 5. 기기 상태 파일 갱신: 지난 상태 + 이번 `reviews.log`.
@@ -55,8 +54,8 @@
 - 애드온: merger.py(다시 씀), exporter.py, wifi.py, readerdecks.py, __init__.py, config.json(설정), docs/DESIGN.md
 - 펌웨어(처음 계획은 "없음"이었으나 형식 5로 바뀜): `src/anki/AnkiStore.cpp`·`.h`(덱별 폴더, 오늘 정보는 `state.json`만,
   덱 목록 숫자를 한 번에 계산, 메모리 부족과 파일 없음 구별, 전원이 끊긴 뒤 `cards.bin`을 로그에 맞춤, `firmware.txt`),
-  `src/activities/anki/`(그림 폴더, 삭제는 로그 먼저), 공용 코드는 `src/network/CrossPointWebServer.cpp`의 WebSocket
-  `START` 한 곳. ankicore: 기억 상태도 간격도 없는 FSRS 카드를 Anki처럼 답함
+  `src/activities/anki/`(그림 폴더, 삭제는 로그 먼저), 공용 코드에는 `src/anki/AnkiHooks.cpp`를 부르는 한 줄씩만
+  둠(`ActivityManager::goHome` 부팅 뒤 복구, `/api/status` 시각, WebSocket `START` 폴더 만들기. 사용자 허용 2026. 12. 8.). ankicore: 기억 상태도 간격도 없는 FSRS 카드를 Anki처럼 답함
 - 테스트: test_resend, test_merge_edges, test_wifi, test_deck_delete 등
 
 ## 기존 사용자
@@ -90,8 +89,9 @@
 - 카드 위치·연습 목록의 카드 번호는 덱 안의 번호로 바꿈.
 - 형식 버전이 바뀌므로 애드온은 기기 펌웨어 버전을 확인하고, 맞지 않으면 펌웨어를 먼저 올리라고 알리고 멈춤
   (Wi-Fi: `/api/status` `version`의 `minianki<버전>`. SD 폴더: 기기가 남기는 버전 표시가 없으면 형식만 확인).
-- 펌웨어는 Anki 코드 안(`src/anki`, `src/activities/anki`)에서만 고침. CrossPoint 공용 코드는 한 곳만 바꿈:
-  `src/network/CrossPointWebServer.cpp`의 WebSocket `START` 처리(대상 폴더가 없으면 만듦. 사용자가 2026. 12. 8. 허용).
+- 펌웨어는 Anki 코드 안(`src/anki`, `src/activities/anki`)에서 고침. CrossPoint 공용 코드에는 `// miniAnki:` 표시를 단
+  호출 한 줄씩만 둠(세 곳: `ActivityManager::goHome`, `CrossPointWebServer::handleStatus`, WebSocket `START`). 하는 일은
+  `src/anki/AnkiHooks.cpp`에 있음(사용자 허용 2026. 12. 8.).
 
 ## Wi-Fi 전송 (결과)
 보고: 큰 덱을 Wi-Fi로 "보내다가 맛갔다". 테스트 덱(카드 3만, 하위 덱 300, 그림 3,000):

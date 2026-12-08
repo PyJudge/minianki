@@ -151,13 +151,16 @@ def restore(backup: str, root: str, state_dir: str) -> dict:
     if there in fmt.DEVICES and there != export.get("device"):
         raise RestoreError(f"The SD card was written for an {fmt.device_label(there)}, the backup is of an "
                            f"{fmt.device_label(export.get('device', fmt.DEFAULT_DEVICE))}.")
+    # The reader's own file (its firmware version) stays as the reader wrote it.
+    fw_path = os.path.join(anki, fmt.FIRMWARE_FILE)
+    firmware = open(fw_path, "rb").read() if os.path.isfile(fw_path) else None
     if os.path.exists(os.path.join(anki, "export.json")):
         os.remove(os.path.join(anki, "export.json"))
     for part in _PARTS:
         shutil.rmtree(os.path.join(root, part), ignore_errors=True)
         shutil.rmtree(os.path.join(root, part) + ".new", ignore_errors=True)
     for rel in _files(backup):
-        if rel != os.path.join(fmt.SD_DIR, "export.json"):
+        if rel not in (os.path.join(fmt.SD_DIR, "export.json"), os.path.join(fmt.SD_DIR, fmt.FIRMWARE_FILE)):
             os.makedirs(os.path.dirname(os.path.join(root, rel)) or root, exist_ok=True)
             shutil.copy2(os.path.join(backup, rel), os.path.join(root, rel))
     st = readerstate.read_json(os.path.join(backup, _STATE))
@@ -165,6 +168,9 @@ def restore(backup: str, root: str, state_dir: str) -> dict:
         _state_as_restored(st, anki)
         readerstate.save(state_dir, st)
     os.makedirs(anki, exist_ok=True)
+    if firmware is not None:
+        with open(fw_path, "wb") as f:
+            f.write(firmware)
     shutil.copy2(os.path.join(backup, fmt.SD_DIR, "export.json"), os.path.join(anki, "export.json"))
     return export
 

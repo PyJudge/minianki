@@ -7,9 +7,7 @@ stay as they are.
 
 from __future__ import annotations
 
-import json
 import os
-import time
 
 from . import fmt, readerstate
 from .merger import NewerLogError, read_log
@@ -27,11 +25,12 @@ CLOCK_ERROR = ("Unable to sync: the reader's clock is not set to the correct tim
 
 
 def before_sync(col, sd_root: str, state_dir: str, firmware: str | None = None,
-                reader_time: int | None = None) -> None:
+                clock_offset: float | None = None) -> None:
     """`firmware`: the reader's version over Wi-Fi (/api/status "version"); for an SD
     card folder the version the reader left there (card_firmware) is used, and without
-    one only the files are checked. `reader_time`: the reader's clock over Wi-Fi
-    (/api/status "time", UTC seconds; an SD card folder cannot tell it)."""
+    one only the files are checked. `clock_offset`: over Wi-Fi, how far the reader's clock
+    was from this computer's when it answered /api/status (seconds; an SD card folder
+    cannot tell it)."""
     anki = os.path.join(sd_root, fmt.SD_DIR)
     try:
         export = readerstate.reader_export(sd_root)
@@ -45,41 +44,21 @@ def before_sync(col, sd_root: str, state_dir: str, firmware: str | None = None,
         log = None
     except (OSError, NewerLogError) as e:
         raise StopSync(f"The reader's reviews cannot be read: {e}") from e
-    try:
-        with open(os.path.join(anki, "state.json"), encoding="utf-8") as f:
-            state = json.load(f)
-        state = state if isinstance(state, dict) else {}
-    except FileNotFoundError:
-        state = {}
-    except ValueError:
-        state = {}  # only today's counts: the next export writes them anew
-    except OSError as e:
-        raise StopSync(f"The reader's {fmt.SD_DIR}/state.json cannot be read ({e}).") from e
-
     firmware = firmware if firmware is not None else card_firmware(sd_root)
     if firmware is not None:
         problem = fmt.firmware_problem(firmware)
         if problem:
             raise StopSync(problem)
-    if reader_time is not None and abs(reader_time - time.time()) > CLOCK_SLACK_SECS:
+    if clock_offset is not None and abs(clock_offset) > CLOCK_SLACK_SECS:
         raise StopSync(CLOCK_ERROR)
 
 
 def card_firmware(sd_root: str) -> str | None:
     """The firmware version a reader left on its SD card: /anki/firmware.txt (written when
-    the Anki screen opens, also when the reader cannot read the decks there), else the
-    "fw" of its state.json (a 1.1.0 reader, written once it has read the decks). None:
-    no reader has opened the card's decks."""
-    anki = os.path.join(sd_root, fmt.SD_DIR)
+    the Anki screen opens, also when the reader cannot read the decks there). None: no
+    reader has opened the card's decks."""
     try:
-        with open(os.path.join(anki, fmt.FIRMWARE_FILE), encoding="utf-8", errors="replace") as f:
-            version = f.readline().strip()
-        if version:
-            return version
+        with open(os.path.join(sd_root, fmt.SD_DIR, fmt.FIRMWARE_FILE), encoding="utf-8", errors="replace") as f:
+            return f.readline().strip() or None
     except OSError:
-        pass
-    try:
-        fw = (readerstate.read_json(os.path.join(anki, "state.json")) or {}).get("fw")
-    except (OSError, ValueError):
-        fw = None
-    return fw if isinstance(fw, str) else None
+        return None

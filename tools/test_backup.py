@@ -129,6 +129,8 @@ def main() -> int:
     want = {k: v for k, v in tree(choice["path"]).items() if k not in ("backup.json", "reader-state.json")}
     check(tree(s.sd) == want, "exactly the backup's files (decks, font, launcher), no log",
           sorted(set(tree(s.sd)) ^ set(want)))
+    check(open(os.path.join(s.sd, "anki", fmt.FIRMWARE_FILE)).read().startswith("2.1.0-minianki"),
+          "the reader's own firmware.txt stays")
     st = readerstate.load(s.state, choice["export_id"])
     on_card = reader_cards(s.sd)
     check(all(bytes(readerstate.record(st["cards"][str(c)])) == bytes(on_card[c]) for c in s.cids),
