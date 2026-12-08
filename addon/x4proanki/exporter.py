@@ -178,7 +178,7 @@ def anki_version() -> str:
 MAX_EXPORT_JSON = 96 * 1024  # what the reader reads (AnkiStore.cpp)
 MAX_STATE_JSON = 32 * 1024
 # Left free in the state.json an export writes: the reader's own copy is a little longer
-# (it adds its firmware version, and counts grow), and it must stay under the limit.
+# (its counts grow, and it adds today's buried siblings), and it must stay under the limit.
 STATE_JSON_ROOM = 256
 
 

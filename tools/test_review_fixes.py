@@ -299,7 +299,7 @@ def main() -> int:
     logs = os.listdir(os.path.join(s.state, "logs"))
     check(len(logs) == 1 and logs[0].startswith("discarded-"), "by default the discarded log is kept", logs)
 
-    # 23. state.json leaves room for what the reader adds (its firmware version, counts):
+    # 23. state.json leaves room for what the reader adds (counts, buried siblings):
     # a state within 256 bytes of the reader's limit is cut as one over it.
     s = Setup(n=300)
     now = int(time.time() * 1000)

@@ -352,6 +352,27 @@ def main() -> int:
             s.merge()  # "Don't add": the log on the reader still merges, its deletion again
             check(not s.col.db.scalar("select 1 from notes where id = ?", gone_nid),
                   "rolled back again, not added: the reader's log merges, its note deletion wins again")
+    # A flag the reader cleared in a later log (only a flag: that log is not offered again)
+    # is not brought back by the earlier log.
+    s = Setup()
+    s.col.close()
+    shutil.copy(os.path.join(s.tmp, "c.anki2"), os.path.join(s.tmp, "before.anki2"))
+    s.col = Collection(os.path.join(s.tmp, "c.anki2"))
+    flagged = s.cids[1]
+    s.reader_answers([s.cids[0]], extra=f"F,{{id}},{{seq}},{flagged},1,{int(time.time() * 1000)}\n")
+    s.merge()
+    exporter.finish_sync(s.sd)
+    time.sleep(1.1)
+    s.reader_answers([], extra=f"F,{{id}},{{seq}},{flagged},0,{int(time.time() * 1000)}\n")
+    s.merge()
+    exporter.finish_sync(s.sd)
+    s.col.close()
+    shutil.copy(os.path.join(s.tmp, "before.anki2"), os.path.join(s.tmp, "c.anki2"))
+    s.col = Collection(os.path.join(s.tmp, "c.anki2"))
+    n, paths = missing_reviews(s.col, s.state)
+    s.merge(readd=paths)
+    check(len(paths) == 1 and s.col.get_card(flagged).user_flag() == 0 and s.why() == [],
+          "rolled back, added again: a flag the reader cleared later stays cleared", (paths, s.why()))
 
     # 5. Logs and backups are kept to a number.
     s = Setup()

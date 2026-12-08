@@ -573,7 +573,7 @@ if mw is not None:
     def _not_updated(rep, what: str, e: Exception, then: str) -> str:
         """The summary's note that the reader was not updated; it says the reviews are safe
         only when some were merged."""
-        text = ("The reviews are in Anki, but " if _merged(rep) else "") + f"{what} not updated ({_why(e)}). {then}"
+        text = ("The reviews are in Anki, but " if _merged(rep) else "") + f"{what} not updated ({_why(e).rstrip('.')}). {then}"
         return text[0].upper() + text[1:]
 
     def _done_summary(rep, exp, sent: int | None, rd, why: list[str] | None) -> None:

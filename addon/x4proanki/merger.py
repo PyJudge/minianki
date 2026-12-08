@@ -365,10 +365,13 @@ def merge_log(col, sd_root: str, state_dir: str, before_write=None, readd: list[
     if view is not None:
         last_flag = {cid: fe for cid, fe in last_flag.items()
                      if str(cid) not in view.cards or bool(view.cards[str(cid)]["flag"]) != fe.marked}
-    # A kept log's flag that Anki lost with the rollback.
+    # A kept log's flag that Anki lost with the rollback, if it is still the reader's (a
+    # later log, not added again, may have changed it back).
     for cid, fe in old_flags.items():
         anki_flag = col.db.scalar("select flags & 7 from cards where id = ?", cid)
-        if cid not in last_flag and anki_flag is not None and bool(anki_flag) != fe.marked:
+        known = view.cards.get(str(cid)) if view is not None else None
+        if (cid not in last_flag and anki_flag is not None and bool(anki_flag) != fe.marked
+                and (known is None or bool(known["flag"]) == fe.marked)):
             last_flag[cid] = fe
 
     # Anki's sync rule (rslib/src/sync/collection/chunks.rs): review history is joined;
