@@ -292,6 +292,9 @@ class Store {
   // Today's data from state.json. False only when memory ran out reading a file that
   // is there: going on would let the next saveState() replace it with an empty day.
   bool loadState();
+  // Writes to cards.bin what the last line of reviews.log says, when a power cut came
+  // between the two writes (see load()).
+  void repairLastWrite();
   bool saveState() const;
   // Reads reviews.log: the highest seq and the X lines (decks deleted on the reader).
   uint32_t readLogs();

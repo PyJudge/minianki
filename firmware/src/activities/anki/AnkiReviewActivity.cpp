@@ -1151,18 +1151,24 @@ bool AnkiReviewActivity::flushWrites() {
       return true;
     }
     case K::Delete: {
-      // Hide the cards first, then log: the add-on deletes whatever the log says, so
-      // a power cut in between must leave cards hidden here (until the next export)
-      // rather than a note deleted in Anki that the reader still shows.
+      // The log first, as for an answer: the add-on deletes whatever the log says. After
+      // a power cut in between, the next start hides the cards (Store::repairLastWrite).
       UndoEntry& u = undo_.back();
+      if (!store_.appendDelete(p.card.noteId)) {
+        undo_.pop_back();  // nothing was logged or hidden
+        break;
+      }
+      u.seq = store_.lastSeq();
       size_t hidden = 0;
-      if (!setDeleted(u.deleted, true, &hidden) || !store_.appendDelete(p.card.noteId)) {
+      if (!setDeleted(u.deleted, true, &hidden)) {
+        // The deletion is logged but not all its cards are hidden: taken back in the log
+        // too, so that the reader and Anki keep the note (the cards hidden so far shown again).
+        store_.appendUndo(u.seq);
         u.deleted.resize(hidden);
         setDeleted(u.deleted, false, nullptr);
         undo_.pop_back();
         break;
       }
-      u.seq = store_.lastSeq();
       // Out of the practice list (one state save); u.mistakes keeps those that were there.
       u.day = store_.removeMistakes(u.mistakes, store_.timingNow());
       return true;
@@ -1177,8 +1183,8 @@ bool AnkiReviewActivity::flushWrites() {
       return true;
     }
     case K::UndoDelete: {
-      // The U line first: a power cut before the cards are written leaves them
-      // hidden here until the next export, and the note kept in Anki.
+      // The U line first: after a power cut before the cards are written, the next
+      // start shows them again (Store::repairLastWrite); the note is kept in Anki.
       const UndoEntry& u = p.undone;
       if (!store_.appendUndo(u.seq) || !setDeleted(u.deleted, false, nullptr)) break;
       // Back into the practice list, unless the day has changed since the deletion.
@@ -1361,7 +1367,9 @@ void AnkiReviewActivity::undo() {
 }
 
 void AnkiReviewActivity::leave() {
-  anki::Store::setResumePoint({});  // left on purpose: waking shows the deck list
+  // The pending write first: while the resume point is set, the next start checks that
+  // cards.bin holds the last logged change (Store::repairLastWrite).
+  if (flushWrites()) anki::Store::setResumePoint({});  // left on purpose: waking shows the deck list
   finish();
 }
 

@@ -47,6 +47,7 @@ constexpr int FORMAT_VERSION = 5;
 constexpr const char* LOG_PATH = "/anki/reviews.log";
 constexpr const char* STATE_PATH = "/anki/state.json";
 constexpr const char* STATE_TMP_PATH = "/anki/state.json.tmp";
+constexpr const char* FIRMWARE_PATH = "/anki/firmware.txt";
 constexpr const char* SETTINGS_PATH = "/.crosspoint/anki.json";
 constexpr size_t MAX_EXPORT_JSON = 96 * 1024;
 constexpr size_t MAX_STATE_JSON = 32 * 1024;
@@ -150,6 +151,79 @@ bool forEachLogLine(const char* path, Visit&& visit) {
   return true;
 }
 
+// The last whole line of the file into `out` (a line with its newline is at most 384
+// characters, see appendLine(): `len` must be more). A line cut short by a power cut (no
+// newline after it) is left out.
+bool lastLine(const char* path, char* out, const size_t len) {
+  HalFile f;
+  if (!Storage.exists(path) || !Storage.openFileForRead("ANKI", path, f)) return false;
+  const size_t size = f.fileSize();
+  const size_t n = std::min(size, len - 1);  // the file's end, read into `out` itself
+  if (n == 0 || !f.seek(size - n) || f.read(out, n) != static_cast<int>(n)) return false;
+  size_t end = n;
+  while (end > 0 && out[end - 1] != '\n') end--;
+  if (end == 0) return false;
+  end--;  // the newline that ends the last whole line
+  size_t start = end;
+  while (start > 0 && out[start - 1] != '\n') start--;
+  if (start == 0 && n < size) return false;  // its start was not read
+  memmove(out, out + start, end - start);
+  out[end - start] = '\0';
+  return true;
+}
+
+// The card of an A line, as it was after the answer:
+// "A,<export>,<seq>,<card id>,<rating>,<answered ms>,<taken ms>,<8 numbers>,<6 optional values>,...".
+// Its fields are split in place (`line` is changed).
+bool parseAnswerLine(char* line, AkCard& card, int64_t& answeredMs) {
+  char* field[21];
+  size_t n = 0;
+  for (char* p = line; n < 21; n++) {
+    field[n] = p;
+    p = strchr(p, ',');
+    if (!p) break;
+    *p++ = '\0';
+  }
+  if (n < 21) return false;  // the revlog fields follow: 21 are split off
+  const auto given = [&field](const size_t i) { return strcmp(field[i], "-") != 0; };
+  card = AkCard{};
+  card.id = strtoll(field[3], nullptr, 10);
+  answeredMs = strtoll(field[5], nullptr, 10);
+  card.ctype = static_cast<uint8_t>(strtoul(field[7], nullptr, 10));
+  card.queue = static_cast<int8_t>(strtol(field[8], nullptr, 10));
+  card.due = static_cast<int32_t>(strtol(field[9], nullptr, 10));
+  card.interval = strtoul(field[10], nullptr, 10);
+  card.ease_factor = static_cast<uint16_t>(strtoul(field[11], nullptr, 10));
+  card.reps = strtoul(field[12], nullptr, 10);
+  card.lapses = strtoul(field[13], nullptr, 10);
+  card.remaining_steps = strtoul(field[14], nullptr, 10);
+  if ((card.has_original_position = given(15))) card.original_position = strtoul(field[15], nullptr, 10);
+  if ((card.has_memory_state = given(16) && given(17))) {
+    card.stability = strtof(field[16], nullptr);
+    card.difficulty = strtof(field[17], nullptr);
+  }
+  if ((card.has_desired_retention = given(18))) card.desired_retention = strtof(field[18], nullptr);
+  if ((card.has_decay = given(19))) card.decay = strtof(field[19], nullptr);
+  if ((card.has_last_review_time = given(20))) card.last_review_time = strtoll(field[20], nullptr, 10);
+  return true;
+}
+
+// The reader's firmware version, for the add-on when it syncs an SD card folder. Written
+// whenever an export is there, also one this firmware cannot read (state.json, which
+// carries it too, is only written once the decks are read), and only when it differs.
+void writeFirmwareVersion() {
+  if (!Storage.exists(EXPORT_PATH)) return;  // never into a folder the add-on did not write
+  std::string have;
+  if (Storage.exists(FIRMWARE_PATH) && Storage.readFileToString("ANKI", FIRMWARE_PATH, 64, have) &&
+      have == CROSSPOINT_VERSION) {
+    return;
+  }
+  HalFile f = Storage.open(FIRMWARE_PATH, O_WRONLY | O_CREAT | O_TRUNC);
+  if (!f) return;
+  f.write(CROSSPOINT_VERSION, strlen(CROSSPOINT_VERSION));
+  f.close();
+}
+
 // One length-prefixed side of text.bin (skipped when `out` is null).
 bool readSide(HalFile& f, std::string* out) {
   uint32_t len = 0;
@@ -210,6 +284,7 @@ int32_t localMinutesWest(const int64_t now) {
 }
 
 bool Store::load() {
+  writeFirmwareVersion();
   {
     // In its own block: export.json's document is freed before state.json is read.
     JsonDocument doc;
@@ -308,7 +383,102 @@ bool Store::load() {
   hidden_.assign(decks_.size(), false);
   seq_ = std::max(seq_, readLogs());
   hideEmptyParents();
+  repairLastWrite();
   return true;
+}
+
+void Store::repairLastWrite() {
+  // Every change of a card is logged before cards.bin is written (an answer, a flag, a
+  // note deletion; the undo of a deletion: its U line first). A power cut between the
+  // two leaves cards.bin behind the log, and the add-on goes by the log: its last line
+  // is done again here. Only after the reader went down inside a deck (the resume point
+  // is still set: leaving a deck clears it after its writes), and only in that deck.
+  const Resume resume = resumePoint();
+  if (resume.deck < 0 || resume.practice || resume.exportId != exportId_ ||
+      static_cast<size_t>(resume.deck) >= decks_.size()) {
+    return;
+  }
+  char line[400];
+  LogLine last;
+  if (!lastLine(LOG_PATH, line, sizeof(line)) || !parseLogLine(line, exportId_, last)) return;
+  enum class Fix : uint8_t { Card, Flag, Deleted } fix = Fix::Card;
+  AkCard logged{};
+  int64_t answeredMs = 0;
+  int64_t noteId = 0;
+  bool on = false;  // Flag: marked; Deleted: hidden
+  switch (last.kind) {
+    case 'A':
+      if (!parseAnswerLine(line, logged, answeredMs)) return;
+      break;
+    case 'F': {                                         // "F,<export>,<seq>,<card id>,<0|1>[,<ms>]"
+      const char* value = line + 3 + exportId_.size();  // at the seq
+      for (int commas = 0; commas < 2 && value; commas++) {
+        value = strchr(value, ',');
+        if (value) value++;
+      }
+      if (!value) return;
+      fix = Fix::Flag;
+      logged.id = last.id;
+      on = *value == '1';
+      break;
+    }
+    case 'D':
+      fix = Fix::Deleted;
+      noteId = last.id;
+      on = true;
+      break;
+    case 'U': {
+      // The undo of a deletion shows the note's cards again (the undo of an answer wrote
+      // its card before this line).
+      bool found = false;
+      forEachLogLine(LOG_PATH, [&](const char* text) {
+        LogLine l;
+        if (parseLogLine(text, exportId_, l) && l.kind == 'D' && l.seq == last.seq) {
+          noteId = l.id;
+          found = true;
+        }
+      });
+      if (!found) return;
+      fix = Fix::Deleted;
+      on = false;
+      break;
+    }
+    default:
+      return;
+  }
+  for (const size_t d : subtree(static_cast<size_t>(resume.deck))) {
+    // What differs from the log: one card, or the cards of one note in this deck.
+    std::vector<std::pair<uint32_t, CardRecord>> behind;
+    bool seen = false;
+    forEachCard(d, [&](const uint32_t index, const CardRecord& rec) {
+      CardRecord r = rec;
+      if (fix == Fix::Deleted) {
+        if (rec.noteId != noteId) return;
+        r.flags = on ? (r.flags | FLAG_DELETED) : (r.flags & ~FLAG_DELETED);
+      } else {
+        if (rec.card.id != logged.id) return;
+        seen = true;
+        if (fix == Fix::Flag) {
+          r.flags = on ? (r.flags | FLAG_MARKED) : (r.flags & ~FLAG_MARKED);
+        } else if (rec.card.ctype != logged.ctype || rec.card.queue != logged.queue || rec.card.due != logged.due ||
+                   rec.card.interval != logged.interval || rec.card.ease_factor != logged.ease_factor ||
+                   rec.card.reps != logged.reps || rec.card.lapses != logged.lapses ||
+                   rec.card.remaining_steps != logged.remaining_steps) {
+          r.card = logged;
+          r.mtime = static_cast<uint32_t>(answeredMs / 1000);  // as an answer stamps it
+        } else {
+          return;  // the answer is in cards.bin
+        }
+      }
+      if (fix == Fix::Card || r.flags != rec.flags) behind.emplace_back(index, r);
+    });
+    for (const auto& [index, r] : behind) {
+      LOG_INF("ANKI", "cards.bin was behind reviews.log (a power cut?): card %u written again",
+              static_cast<unsigned>(index));
+      writeCard(index, r);
+    }
+    if (seen) break;  // a card is in one deck
+  }
 }
 
 int64_t Store::nowMs() const { return static_cast<int64_t>(time(nullptr)) * 1000; }
