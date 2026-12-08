@@ -4,6 +4,11 @@ without asking for each folder first. A folder with a protected name (hidden: it
 starts with a dot, or a system folder) is never made this way, as /mkdir never makes
 one; a file can still go to one that is there.
 
+The simulator's storage makes the folders above a file by itself when the file is
+opened, so the reader's "open fails, make the folder, open again" steps only run on a
+real reader: this test shows the result (the file is there) and the protected-folder
+rule, which is checked before the open.
+
     python tools/test_ws_folders.py      (needs the X4 Pro simulator built)
 """
 

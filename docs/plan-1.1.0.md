@@ -18,10 +18,12 @@
    - 기기 파일을 읽을 수 없음
    - 기기 펌웨어 버전이 이 애드온과 맞지 않음(Wi-Fi: `/api/status` `version`)
    - 시간대가 다름(B 방식: `state.json` 공부 수가 0이 아니면 마지막 답 시각을 Anki 방식으로 날짜로 바꿔
-     `state.json` 날짜와 비교. 다르면 "기기 Settings > System > Clock에서 시간대를 맞춘 뒤 다시 동기화" 안내 후 멈춤.
-     공부 수가 모두 0이면 판단하지 않음)
+     `state.json` 날짜와 비교. 다르면 기기 Settings > System > Clock에서 시간대를 맞추라고 알리고 "Merge now?"를
+     동기화마다 물음(예: 병합, 아니오: 멈춤. 기기는 하루를 뒤로 돌리지 않으므로 시간대를 고친 뒤에도 같은 답으로 다시 물음).
+     공부 수가 모두 0이면 판단하지 않음. 다른 컬렉션의 덱이면 묻지 않음)
 3. 컬렉션 되돌림: 컴퓨터에 남은 이 내보내기의 로그에 Anki에 없는 복습이 있으면 창을 띄운다.
-   "기기에서 합쳤던 복습 N개가 Anki에 없습니다(백업 복원이나 AnkiWeb 다운로드?). 다시 넣을까요? [다시 넣기] [넣지 않기]"
+   "기기에서 합쳤던 복습 N개가 Anki에 없습니다(백업 복원이나 AnkiWeb 다운로드?). 다시 넣을까요?"
+   단추 셋: [Add again] [Don't add] [Cancel]. Cancel·Esc·창 닫기는 아무것도 바꾸지 않고 동기화를 멈춤.
 4. 합치기(쓰기 직전 백업. miniAnki가 만든 백업 최근 30개 보관, 설정 `keep_backups`):
    새 복습만 넣음(복습 번호로 거름). "Anki에서 바뀌었나"는 Anki 카드와 지난 동기화 때 기기 상태를 직접 비교.
    둘 다 바뀌었으면 늦은 쪽이 통째로 이김. 오늘 공부 수·형제 묻기·노트 삭제는 새 복습에 대해서만.
@@ -52,7 +54,10 @@
 
 ## 바뀌는 파일
 - 애드온: merger.py(다시 씀), exporter.py, wifi.py, readerdecks.py, __init__.py, config.json(설정), docs/DESIGN.md
-- 펌웨어: 없음(합친 로그가 없어도 동작함을 확인: AnkiStore.cpp readLogs·loadState)
+- 펌웨어(처음 계획은 "없음"이었으나 형식 5로 바뀜): `src/anki/AnkiStore.cpp`·`.h`(덱별 폴더, 오늘 정보는 `state.json`만,
+  덱 목록 숫자를 한 번에 계산, 메모리 부족과 파일 없음 구별, 전원이 끊긴 뒤 `cards.bin`을 로그에 맞춤, `firmware.txt`),
+  `src/activities/anki/`(그림 폴더, 삭제는 로그 먼저), 공용 코드는 `src/network/CrossPointWebServer.cpp`의 WebSocket
+  `START` 한 곳. ankicore: 기억 상태도 간격도 없는 FSRS 카드를 Anki처럼 답함
 - 테스트: test_resend, test_merge_edges, test_wifi, test_deck_delete 등
 
 ## 기존 사용자
@@ -89,12 +94,19 @@
 - 펌웨어는 Anki 코드 안(`src/anki`, `src/activities/anki`)에서만 고침. CrossPoint 공용 코드는 한 곳만 바꿈:
   `src/network/CrossPointWebServer.cpp`의 WebSocket `START` 처리(대상 폴더가 없으면 만듦. 사용자가 2026. 12. 8. 허용).
 
-## Wi-Fi 전송 테스트 (진행 중)
-보고: 큰 덱을 Wi-Fi로 "보내다가 맛갔다". 원인 미확인. 테스트 덱(카드 3만, 하위 덱 300, 그림 3,000):
+## Wi-Fi 전송 (결과)
+보고: 큰 덱을 Wi-Fi로 "보내다가 맛갔다". 테스트 덱(카드 3만, 하위 덱 300, 그림 3,000):
 `export.json` 76 KB, `text.bin` 24 MB, `cards.bin` 2.9 MB, 그림 폴더 106 MB·파일 6,000개, 합계 약 133 MB.
-기기에서 파일 2,959개(43 MB)를 하나씩 받는 데 약 20분. 테스트 덱을 X4 Pro(펌웨어 1.0.0)로 보내니 작은 그림 파일도
-파일 하나에 약 0.9~1초: 6,013개면 1시간 반 넘게 걸림(진행 중, 끊기는 곳과 파일이 늘수록 느려지는지 확인 중).
-그림 파일 구성(.png+.pxc)은 바꾸지 않기로 함. .pxc는 기기 본문 폭(테마 여백·화면 방향에 따라 다름)에 맞을 때만 쓰이고
-아니면 .png가 필요하기 때문(`AnkiReviewActivity.cpp:782`, `ImageBlock.cpp` readValidCacheHeader).
-속도는 요청 수와 전송 방식에서 찾음: 연결 재사용(keep-alive), 덱별 폴더로 한 폴더의 파일 수 줄이기(FAT은 파일을 만들 때
-폴더를 훑음), 바뀐 덱만 보내기, 끊겨도 이어 보내기(지금도 파일마다 목록 저장). 최종 결과는 전송 테스트가 끝나면 추가.
+X4 Pro(펌웨어 1.0.0)로 보내니 작은 그림 파일도 파일 하나에 약 0.9~1초(6,013개면 1시간 반 넘음).
+- 원인: 파일 하나에 걸리던 약 1초는 대부분 폴더 훑기였음(FAT은 파일을 만들 때 그 폴더를 처음부터 훑음). 2026. 12. 8.
+  X4 Pro 실측(DESIGN 3번): 8 KB 파일을 빈 폴더에 쓰면 HTTP 0.127초·WebSocket 0.067초, 파일 2,936개가 든 폴더에 쓰면
+  HTTP 1.415초·WebSocket 0.959초.
+- 연결 재사용(keep-alive)은 쓸 수 없었음: 기기의 HTTP 서버가 응답마다 `Connection: close`를 보내고 클라이언트를 버림
+  (arduino-esp32 `WebServer.cpp`). 대신 기기의 WebSocket 올리기(포트 81)로 연결 하나에 파일을 차례로 보냄. 포트 81이
+  응답하지 않으면 HTTP `/upload`로 보냄(요청마다 연결을 새로 맺음). 1 MB 파일: HTTP 3.68초(약 270 KB/s), WebSocket
+  2.44초(약 410 KB/s).
+- 그 밖에: 그림을 덱 폴더 안의 이름 앞 2자 하위 폴더로 나눔, 바뀐 덱만 보냄, 끊겨도 이어 보냄(보낸 파일 목록을 1초마다 저장),
+  끊긴 요청은 세 번까지 다시 시도.
+- 그림 파일 구성(.png+.pxc)은 바꾸지 않음. .pxc는 기기 본문 폭(테마 여백·화면 방향에 따라 다름)에 맞을 때만 쓰이고
+  아니면 .png가 필요하기 때문(`AnkiReviewActivity.cpp` `layoutWindow`, `ImageBlock.cpp` readValidCacheHeader).
+- 그림 6,000개·133 MB 덱의 첫 전송 추정: 1.0.x 약 2시간 → 약 10분(DESIGN 6번 "Wi-Fi 전송").

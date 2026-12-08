@@ -27,7 +27,8 @@ never invoke or probe raw `clang-format`. Run `pio check` when relevant.
 
 [firmware-handoff](../skills/firmware-handoff/SKILL.md) owns firmware review rounds,
 final build ordering, and human acceptance. The main agent owns tests, builds,
-and diagnostic code. Reviewers inspect source and recorded results only.
+and diagnostic code. Reviewers confirm their findings by running code in their own
+scratch copy, never in the candidate's worktree (see firmware-handoff).
 
 Run the smallest meaningful regression checks for the changed contract. Reuse
 green results until a change or failure invalidates them. Test-only, diagnostic,
