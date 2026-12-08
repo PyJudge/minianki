@@ -23,7 +23,6 @@ namespace {
 // rest wait for the next session. Anki has no cap; daily limits rarely reach it.
 // Boards without PSRAM (X3, X4) keep the queues smaller.
 size_t maxQueue() { return anki::hasPsram() ? 2000 : 500; }
-constexpr const char* MEDIA_DIR = "/anki/media/";
 constexpr uint8_t RATING_AGAIN = 1;
 constexpr uint8_t RATING_GOOD = 3;
 // Screens are laid out ahead only with this much internal RAM free, 16 KB above
@@ -773,7 +772,7 @@ std::string plainCardHtml(const std::string& html) {
 }
 }  // namespace
 
-bool AnkiReviewActivity::layoutWindow(const std::string& html, CardPageWindow& window,
+bool AnkiReviewActivity::layoutWindow(const uint32_t card, const std::string& html, CardPageWindow& window,
                                       std::vector<std::unique_ptr<Page>>& out) {
   out.clear();
   const auto& metrics = UITheme::getInstance().getMetrics();
@@ -788,7 +787,7 @@ bool AnkiReviewActivity::layoutWindow(const std::string& html, CardPageWindow& w
       2 * metrics.verticalSpacing;
   if (width <= 0 || height <= 0) return false;
   return buildCardHtmlWindow(renderer, html.empty() ? std::string("<p></p>") : html, static_cast<uint16_t>(width),
-                             static_cast<uint16_t>(height), bodyFontId_, MEDIA_DIR, window, out);
+                             static_cast<uint16_t>(height), bodyFontId_, store_.imageDir(card).c_str(), window, out);
 }
 
 // The text a screen is laid out from: the card on screen, or the next card's question.
@@ -856,7 +855,7 @@ AnkiReviewActivity::Screen* AnkiReviewActivity::layoutScreens(const ScreenKey& k
   window.first = window.last ? 0 : key.page;
   window.count = static_cast<uint16_t>(window.last ? 1 : std::min<size_t>(count, AHEAD_SCREENS));
   std::vector<std::unique_ptr<Page>> pages;
-  if (!layoutWindow(key.plain ? plain : *html, window, pages)) return nullptr;
+  if (!layoutWindow(key.card, key.plain ? plain : *html, window, pages)) return nullptr;
   Screen* first = nullptr;
   for (size_t i = 0; i < pages.size(); i++) {
     ScreenKey k = key;

@@ -192,7 +192,9 @@ class AnkiReviewActivity final : public Activity {
   };
   MenuRect menuRect() const;  // where the menu is drawn: shared by drawing and taps
   int cardTop() const;        // first y below the header
-  bool layoutWindow(const std::string& html, CardPageWindow& window, std::vector<std::unique_ptr<Page>>& out);
+  // `card`: the card the text belongs to (its images are in its deck's folder).
+  bool layoutWindow(uint32_t card, const std::string& html, CardPageWindow& window,
+                    std::vector<std::unique_ptr<Page>>& out);
   void dropFromQueues(uint32_t index);
   void fail(const char* message);
   void leave();

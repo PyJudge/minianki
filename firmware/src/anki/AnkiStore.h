@@ -7,12 +7,15 @@
 #include <string>
 #include <vector>
 
-// Data of an Anki export on the SD card (see miniAnki docs/DESIGN.md, format 3 or 4):
-//   /anki/export.json  collection settings, presets, decks, today's mistakes and studied new cards
-//   /anki/cards.bin    CardRecord (96 bytes) per card, decks are contiguous ranges
-//   /anki/text.bin     question/answer XHTML, addressed by textOffset
-//   /anki/reviews.log  answers, flag changes and deletions made on the reader (append only)
-//   /anki/state.json   today's study counts and mistakes on the reader
+// Data of an Anki export on the SD card (see miniAnki docs/DESIGN.md, format 5):
+//   /anki/export.json            what does not change: collection settings, presets, the deck list
+//   /anki/state.json             all of today's data: the day, study counts, practice lists, buried notes
+//                                (written by the add-on with the export, then by the reader)
+//   /anki/decks/<deck id>/cards.bin   CardRecord (96 bytes) per card of the deck
+//   /anki/decks/<deck id>/text.bin    question/answer XHTML, addressed by textOffset
+//   /anki/decks/<deck id>/<image>     the deck's card images (.png and .pxc)
+//   /anki/reviews.log            answers, flag changes and deletions since the last sync (append only)
+// A card's index counts through the decks in export order (Deck::first + its place in the deck).
 // Scheduling itself is done by ankicore (Anki's own Rust code).
 namespace anki {
 
@@ -43,7 +46,7 @@ constexpr uint16_t FLAG_DELETED = 2;
 struct CardRecord {
   AkCard card;
   int64_t noteId;
-  uint16_t deck;
+  uint16_t deck;  // index in export.json "decks": set when the record is read (the file's value is not used)
   uint16_t flags;
   uint32_t textOffset;
   uint32_t mtime;  // Anki's card mod (s): orders reviews due the same day
@@ -76,17 +79,19 @@ struct Preset {
 
 struct Deck {
   std::string name;
+  int64_t id = 0;  // Anki's deck id: its folder is /anki/decks/<id>
   uint16_t preset = 0;
-  uint32_t first = 0;
+  uint32_t first = 0;  // index of its first card: the cards of the decks before it
   uint32_t count = 0;
-  // Studied today (export counts, then the reader's). Negative after Anki's custom
+  uint32_t day = 0;  // Anki's day its card files were made: cards exported buried wait until it is over
+  // Studied today (state.json). Negative after Anki's custom
   // study "increase today's limit" (rslib/src/decks/stats.rs extend_limits).
   int32_t newDone = 0;
   int32_t reviewsDone = 0;
   // The deck's own limits ("This deck" / "Today only" in Anki), -1 = none.
   int32_t newLimit = -1;
   int32_t reviewLimit = -1;
-  int32_t newLimitToday = -1;  // valid on the export's day only
+  int32_t newLimitToday = -1;  // valid on the export's day only (export.json "today")
   int32_t reviewLimitToday = -1;
   // The practice list ("New and missed"): card indices answered Again today or
   // new cards studied today, in the order they joined (key "mistakes").
@@ -123,7 +128,7 @@ struct Remaining {
 
 class Store {
  public:
-  // Reads export.json and today's state. False with lastError() set on failure.
+  // Reads export.json and today's state (state.json). False with lastError() set on failure.
   bool load();
   const char* lastError() const { return error_; }
   bool clockUsable() const { return clockUsable_; }
@@ -139,16 +144,18 @@ class Store {
   bool readCard(uint32_t index, CardRecord& out) const;
   // Every card of one deck in file order, through one open file (a whole-deck
   // pass with readCard() would reopen cards.bin for each card). False when
-  // cards.bin cannot be read.
+  // the deck's cards.bin cannot be read.
   template <typename Visit>
   bool forEachCard(size_t deckIndex, Visit&& visit) const {
     const Deck& d = decks_[deckIndex];
+    if (d.count == 0) return true;  // a parent deck without cards has no folder
     HalFile f;
-    if (!openCardsAt(d.first, f)) return false;
-    const bool unbury = unburyExported(timingNow());
+    if (!openCards(deckIndex, f)) return false;
+    const bool unbury = unburyExported(deckIndex, timingNow());
     CardRecord r;
     for (uint32_t k = 0; k < d.count; k++) {
       if (f.read(&r, sizeof(r)) != static_cast<int>(sizeof(r))) return false;
+      r.deck = static_cast<uint16_t>(deckIndex);
       if (unbury) restoreBuried(r.card);
       visit(d.first + k, r);
     }
@@ -159,13 +166,15 @@ class Store {
   // The answer below Anki's divider, without the question (empty when the
   // template has no divider).
   bool readAnswerOnly(const CardRecord& rec, std::string& out) const;
+  // The folder of the card's images ("/anki/decks/<deck id>/"); empty for a card of no deck.
+  std::string imageDir(uint32_t index) const;
 
   // Stands for every deck in subtree() and subtreeMistakes(); practice only.
   static constexpr size_t ALL_DECKS = 0xFFFF;
   // The deck and its subdecks ("Name" and "Name::..."), in export order, without
   // the decks deleted on the reader.
   std::vector<size_t> subtree(size_t deckIndex) const;
-  // Deleted on the reader (an X line in this export's logs, or under such a deck),
+  // Deleted on the reader (an X line in reviews.log, or under such a deck),
   // or a deck with no cards of its own whose subdecks all are.
   bool hidden(size_t deckIndex) const { return hidden_[deckIndex]; }
   // Lines of reviews.log (A, F, D, not undone) for cards or notes of the deck's subtree:
@@ -267,16 +276,20 @@ class Store {
   const std::string& exportId() const { return exportId_; }
 
  private:
-  bool openCardsAt(uint32_t first, HalFile& f) const;
+  // The deck holding card `index`, or -1.
+  int deckOf(uint32_t index) const;
+  // "/anki/decks/<deck id>/<name>" into `out`.
+  void deckFile(size_t deckIndex, const char* name, char* out, size_t len) const;
+  bool openCards(size_t deckIndex, HalFile& f) const;
   // Anki unburies every buried card when the day rolls over (rslib/src/scheduler/
   // bury_and_suspend.rs unbury_on_day_rollover): a card exported buried (queue -2
-  // or -3) is read with its queue restored once the export's day is over.
-  bool unburyExported(const AkTiming& t) const { return t.days_elapsed > exportDay_; }
+  // or -3) is read with its queue restored once the day its deck was written is over.
+  bool unburyExported(size_t deckIndex, const AkTiming& t) const { return t.days_elapsed > decks_[deckIndex].day; }
   static void restoreBuried(AkCard& c);
   void rollDay(const AkTiming& t);
   void loadState();
   bool saveState() const;
-  // Reads reviews.log and this export's merged logs: the highest seq and the X lines.
+  // Reads reviews.log: the highest seq and the X lines (decks deleted on the reader).
   uint32_t readLogs();
   void hideSubtree(size_t deckIndex);
   void hideEmptyParents();
@@ -305,7 +318,7 @@ class Store {
   std::vector<BuriedNote>::iterator findBuried(int64_t noteId);
   std::vector<BuriedNote>::const_iterator findBuried(int64_t noteId) const;
   // Last seq logged. state.json's copy may lag (answers do not save it): load() takes
-  // the highest of it, reviews.log and the merged logs' names.
+  // the higher of it and reviews.log's.
   uint32_t seq_ = 0;
   bool clockUsable_ = true;
   bool newIgnoresReviewLimit_ = false;

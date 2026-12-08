@@ -42,8 +42,8 @@ void returnToDecksAfterRestart() {
 namespace {
 
 constexpr const char* EXPORT_PATH = "/anki/export.json";
-constexpr const char* CARDS_PATH = "/anki/cards.bin";
-constexpr const char* TEXT_PATH = "/anki/text.bin";
+constexpr const char* DECKS_DIR = "/anki/decks";
+constexpr int FORMAT_VERSION = 5;
 constexpr const char* LOG_PATH = "/anki/reviews.log";
 constexpr const char* STATE_PATH = "/anki/state.json";
 constexpr const char* STATE_TMP_PATH = "/anki/state.json.tmp";
@@ -92,11 +92,6 @@ bool parsePreset(JsonObjectConst o, Preset& p) {
   p.newMix = mix(o["new_mix"] | 0u);
   p.interdayMix = mix(o["interday_mix"] | 0u);
   return c.n_fsrs_params == 0 || c.n_fsrs_params == 17 || c.n_fsrs_params == 19 || c.n_fsrs_params == 21;
-}
-
-void readIndices(JsonArrayConst arr, std::vector<uint32_t>& out) {
-  out.clear();
-  for (JsonVariantConst v : arr) out.push_back(v.as<uint32_t>());
 }
 
 // "Name" itself or one of its subdecks ("Name::...").
@@ -193,10 +188,11 @@ int32_t localMinutesWest(const int64_t now) {
 bool Store::load() {
   std::string json;
   if (!Storage.readFileToString("ANKI", EXPORT_PATH, MAX_EXPORT_JSON, json)) {
-    // The add-on hides export.json while it replaces the cards and sends it last:
-    // cards without it mean a transfer that did not finish.
-    error_ = !Storage.exists(EXPORT_PATH) && Storage.exists(CARDS_PATH) ? "Transfer not finished: sync again"
-                                                                        : "No Anki export on the SD card";
+    // The add-on removes export.json before it changes anything the decks are read
+    // with (cards, text, font) and sends it last: deck files without it mean a
+    // transfer that did not finish.
+    const bool unfinished = !Storage.exists(EXPORT_PATH) && (Storage.exists(DECKS_DIR) || Storage.exists(STATE_PATH));
+    error_ = unfinished ? "Transfer not finished: sync again" : "No Anki export on the SD card";
     return false;
   }
   JsonDocument doc;
@@ -204,10 +200,11 @@ bool Store::load() {
     error_ = "Anki export is damaged or too new";
     return false;
   }
-  // Version 4 adds the add-on's deck ids ("roots", "excluded", "id"): not used here.
+  // Version 5: a folder per deck, today's data in state.json only. "roots" and
+  // "excluded" are the add-on's: not used here.
   const int version = doc["version"] | 0;
-  if (version != 3 && version != 4) {
-    error_ = version < 3 ? "Anki export is too old: export again" : "Anki export is damaged or too new";
+  if (version != FORMAT_VERSION) {
+    error_ = version < FORMAT_VERSION ? "Anki export is too old: sync again" : "Anki export is damaged or too new";
     return false;
   }
   exportId_ = doc["export_id"] | "";
@@ -232,20 +229,21 @@ bool Store::load() {
     presets_.push_back(p);
   }
   decks_.clear();
+  uint32_t first = 0;
   for (JsonObjectConst o : doc["decks"].as<JsonArrayConst>()) {
     Deck d;
     d.name = o["name"] | "";
+    d.id = o["id"] | int64_t{0};
     d.preset = o["preset"] | 0;
-    d.first = o["first"] | 0u;
     d.count = o["count"] | 0u;
-    d.newDone = o["new_done"] | int32_t{0};
-    d.reviewsDone = o["rev_done"] | int32_t{0};
+    d.day = o["day"] | exportDay_;
+    d.first = first;
+    first += d.count;
     const auto limit = [&o](const char* key) { return o[key].isNull() ? -1 : o[key].as<int32_t>(); };
     d.newLimit = limit("new_limit");
     d.reviewLimit = limit("rev_limit");
     d.newLimitToday = limit("new_limit_today");
     d.reviewLimitToday = limit("rev_limit_today");
-    readIndices(o["mistakes"].as<JsonArrayConst>(), d.mistakes);
     if (d.preset >= presets_.size()) {
       error_ = "Anki export refers to a missing preset";
       return false;
@@ -271,7 +269,7 @@ bool Store::load() {
   loadState();
   // A wrong clock must not wipe today's counts and mistakes.
   if (clockUsable_) rollDay(timingNow());
-  // The log is the record the PC trusts: never reuse a seq it already holds,
+  // Never reuse a seq the log already holds (a U line names the seq it cancels),
   // even when state.json was lost or is older than the log. Its X lines hide decks.
   hidden_.assign(decks_.size(), false);
   seq_ = std::max(seq_, readLogs());
@@ -288,12 +286,38 @@ AkTiming Store::timingNow() const {
   return t;
 }
 
+int Store::deckOf(const uint32_t index) const {
+  // Decks are in export order, `first` rising; a deck without cards holds no index.
+  auto it = std::upper_bound(decks_.begin(), decks_.end(), index,
+                             [](const uint32_t i, const Deck& d) { return i < d.first; });
+  while (it != decks_.begin()) {
+    --it;
+    if (index - it->first < it->count) return static_cast<int>(it - decks_.begin());
+    if (it->count) break;
+  }
+  return -1;
+}
+
+void Store::deckFile(const size_t deckIndex, const char* name, char* out, const size_t len) const {
+  snprintf(out, len, "%s/%" PRId64 "/%s", DECKS_DIR, decks_[deckIndex].id, name);
+}
+
+std::string Store::imageDir(const uint32_t index) const {
+  const int deck = deckOf(index);
+  if (deck < 0) return std::string();
+  char path[64];
+  deckFile(static_cast<size_t>(deck), "", path, sizeof(path));
+  return path;
+}
+
 bool Store::readCard(const uint32_t index, CardRecord& out) const {
+  const int deck = deckOf(index);
   HalFile f;
-  if (!Storage.openFileForRead("ANKI", CARDS_PATH, f)) return false;
-  if (!f.seek(static_cast<size_t>(index) * sizeof(CardRecord))) return false;
+  if (deck < 0 || !openCards(static_cast<size_t>(deck), f)) return false;
+  if (!f.seek(static_cast<size_t>(index - decks_[deck].first) * sizeof(CardRecord))) return false;
   if (f.read(&out, sizeof(out)) != static_cast<int>(sizeof(out))) return false;
-  if (unburyExported(timingNow())) restoreBuried(out.card);
+  out.deck = static_cast<uint16_t>(deck);
+  if (unburyExported(static_cast<size_t>(deck), timingNow())) restoreBuried(out.card);
   return true;
 }
 
@@ -315,28 +339,40 @@ void Store::restoreBuried(AkCard& c) {
   }
 }
 
-bool Store::openCardsAt(const uint32_t first, HalFile& f) const {
-  return Storage.openFileForRead("ANKI", CARDS_PATH, f) && f.seek(static_cast<size_t>(first) * sizeof(CardRecord));
+bool Store::openCards(const size_t deckIndex, HalFile& f) const {
+  char path[64];
+  deckFile(deckIndex, "cards.bin", path, sizeof(path));
+  return Storage.openFileForRead("ANKI", path, f);
 }
 
 bool Store::writeCard(const uint32_t index, const CardRecord& rec) const {
-  HalFile f = Storage.open(CARDS_PATH, O_RDWR);
-  if (!f || !f.seek(static_cast<size_t>(index) * sizeof(CardRecord))) return false;
+  const int deck = deckOf(index);
+  if (deck < 0) return false;
+  char path[64];
+  deckFile(static_cast<size_t>(deck), "cards.bin", path, sizeof(path));
+  HalFile f = Storage.open(path, O_RDWR);
+  if (!f || !f.seek(static_cast<size_t>(index - decks_[deck].first) * sizeof(CardRecord))) return false;
   const bool ok = f.write(&rec, sizeof(rec)) == sizeof(rec);
   f.flush();
   return ok;
 }
 
 bool Store::readSides(const CardRecord& rec, std::string& question, std::string& answer) const {
+  if (rec.deck >= decks_.size()) return false;
+  char path[64];
+  deckFile(rec.deck, "text.bin", path, sizeof(path));
   HalFile f;
-  return Storage.openFileForRead("ANKI", TEXT_PATH, f) && f.seek(rec.textOffset) && readSide(f, &question) &&
+  return Storage.openFileForRead("ANKI", path, f) && f.seek(rec.textOffset) && readSide(f, &question) &&
          readSide(f, &answer);
 }
 
 bool Store::readAnswerOnly(const CardRecord& rec, std::string& out) const {
+  if (rec.deck >= decks_.size()) return false;
+  char path[64];
+  deckFile(rec.deck, "text.bin", path, sizeof(path));
   HalFile f;
   // After the question and the whole answer side.
-  return Storage.openFileForRead("ANKI", TEXT_PATH, f) && f.seek(rec.textOffset) && readSide(f, nullptr) &&
+  return Storage.openFileForRead("ANKI", path, f) && f.seek(rec.textOffset) && readSide(f, nullptr) &&
          readSide(f, nullptr) && readSide(f, &out);
 }
 
@@ -610,27 +646,9 @@ uint32_t Store::readLogs() {
       hideSubtree(static_cast<size_t>(l.id));
     }
   };
+  // The only log: the add-on keeps merged logs on the computer and removes this
+  // one when a sync ends (a sync that stops before that leaves it, X lines included).
   forEachLogLine(LOG_PATH, read);
-  // The PC renames merged logs to "reviews.merged-<id>-<seq>.log"; their seqs
-  // are taken too, or a lost state.json would restart below them. Their X lines
-  // count as well: a sync can stop after the rename, before the new export.
-  std::vector<std::string> merged;
-  auto dir = Storage.open("/anki");
-  if (dir && dir.isDirectory()) {
-    char name[96];
-    const std::string prefix = "reviews.merged-" + exportId_ + "-";
-    for (auto entry = dir.openNextFile(); entry; entry = dir.openNextFile()) {
-      name[0] = '\0';
-      entry.getName(name, sizeof(name));
-      entry.close();
-      if (strncmp(name, prefix.c_str(), prefix.size()) == 0) {
-        best = std::max<uint32_t>(best, strtoul(name + prefix.size(), nullptr, 10));
-        merged.emplace_back(std::string("/anki/") + name);
-      }
-    }
-  }
-  if (dir) dir.close();
-  for (const std::string& path : merged) forEachLogLine(path.c_str(), read);
   return best;
 }
 
@@ -778,11 +796,13 @@ const std::vector<uint32_t>& Store::mistakes(const size_t deckIndex, const AkTim
 }
 
 void Store::loadState() {
+  // Today's data lives here only (the add-on writes the first one with the export).
+  // Without it, or with another export's, the day starts empty.
   std::string json;
-  if (!Storage.readFileToString("ANKI", STATE_PATH, MAX_STATE_JSON, json)) return;  // first start: export counts
+  if (!Storage.readFileToString("ANKI", STATE_PATH, MAX_STATE_JSON, json)) return;
   JsonDocument doc;
   if (deserializeJson(doc, json) != DeserializationError::Ok || std::string(doc["export_id"] | "") != exportId_) {
-    return;  // another export's state: start from this export's counts
+    return;
   }
   seq_ = doc["seq"] | 0u;
   todayDay_ = doc["day"] | exportDay_;
@@ -801,16 +821,26 @@ void Store::loadState() {
   JsonArrayConst decks = doc["decks"].as<JsonArrayConst>();
   for (size_t i = 0; i < decks_.size() && i < decks.size(); i++) {
     JsonObjectConst o = decks[i];
-    decks_[i].newDone = o["new"] | int32_t{0};
-    decks_[i].reviewsDone = o["rev"] | int32_t{0};
-    readIndices(o["mistakes"].as<JsonArrayConst>(), decks_[i].mistakes);
-    readIndices(o["practiced"].as<JsonArrayConst>(), decks_[i].practiced);
+    Deck& d = decks_[i];
+    d.newDone = o["new"] | int32_t{0};
+    d.reviewsDone = o["rev"] | int32_t{0};
+    // The file numbers cards within their deck; in memory they count from Deck::first.
+    const auto readList = [&d](JsonArrayConst arr, std::vector<uint32_t>& list) {
+      list.clear();
+      for (JsonVariantConst v : arr) {
+        const uint32_t k = v.as<uint32_t>();
+        if (k < d.count) list.push_back(d.first + k);
+      }
+    };
+    readList(o["mistakes"].as<JsonArrayConst>(), d.mistakes);
+    readList(o["practiced"].as<JsonArrayConst>(), d.practiced);
   }
 }
 
 bool Store::saveState() const {
   JsonDocument doc;
   doc["export_id"] = exportId_;
+  doc["fw"] = CROSSPOINT_VERSION;  // the add-on checks it when it syncs an SD card folder
   doc["seq"] = seq_;
   doc["day"] = todayDay_;
   if (!buriedNotes_.empty()) {
@@ -825,10 +855,10 @@ bool Store::saveState() const {
     o["new"] = d.newDone;
     o["rev"] = d.reviewsDone;
     JsonArray m = o["mistakes"].to<JsonArray>();
-    for (const uint32_t i : d.mistakes) m.add(i);
+    for (const uint32_t i : d.mistakes) m.add(i - d.first);
     if (!d.practiced.empty()) {
       JsonArray p = o["practiced"].to<JsonArray>();
-      for (const uint32_t i : d.practiced) p.add(i);
+      for (const uint32_t i : d.practiced) p.add(i - d.first);
     }
   }
   // Out of memory (a document missing entries, or no room for the text) must

@@ -3125,6 +3125,9 @@ void CrossPointWebServer::onWebSocketEvent(uint8_t num, WStype_t type, uint8_t* 
           }
 
           resetTaskWatchdogIfSubscribed();
+          // miniAnki: a client sending many small files to many folders (a folder per deck)
+          // need not ask for each folder first.
+          if (wsUploadPath.length() > 1) Storage.ensureDirectoryExists(wsUploadPath.c_str());
           if (Storage.exists(filePath.c_str())) {
             LOG_DBG("WS", "Upload collision: %s", filePath.c_str());
             wsServer->sendTXT(num, "ERROR:File already exists: " + wsUploadFileName);
