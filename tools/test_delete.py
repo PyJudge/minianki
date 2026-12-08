@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_merge_edges import Reader  # noqa: E402
 from x4proanki.exporter import PendingReviewsError, export_decks  # noqa: E402
-from x4proanki.merger import merge_log, parse_log  # noqa: E402
+from x4proanki.merger import merge_log, read_log  # noqa: E402
 
 ok = True
 
@@ -73,8 +73,8 @@ def main() -> int:
     reader.delete(nid0, now + 1000)
     reader.answer(cids[1], 3, now + 2000)
     reader.write()
-    _, pending = parse_log(open(os.path.join(sd, "anki", "reviews.log")).read())
-    check(len(pending) == 3, f"answers and the deletion are pending ({len(pending)})")
+    log = read_log(open(os.path.join(sd, "anki", "reviews.log")).read())
+    check(len(log.answers) + len(log.deletes) == 3, f"answers and the deletion are pending ({log})")
     try:
         export_decks(col, [did], sd, state)
         check(False, "export over an unmerged deletion was not refused")

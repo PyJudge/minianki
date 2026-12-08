@@ -1,5 +1,7 @@
 """Merge edge cases: buried / filtered cards, a card changed in Anki after the
-reader's answer, damaged log lines, a reader clock running ahead, and the backup hook.
+reader's answer, damaged log lines, a reader clock running ahead, the backup hook,
+a merge without this computer's record of the export, and logs of other profiles
+or other exports.
 
     python tools/test_merge_edges.py      (Anki oracle venv, like test_merge.py)
 """
@@ -18,7 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from test_merge import log_line  # noqa: E402
+from test_merge import Reader  # noqa: E402,F401  (other tests take it from here)
 from x4proanki import akffi, fmt  # noqa: E402
 from x4proanki.exporter import ExportError, export_decks  # noqa: E402
 from x4proanki.merger import merge_log  # noqa: E402
@@ -31,39 +33,6 @@ def check(cond, msg):
     if not cond:
         ok = False
         print("FAIL:", msg)
-
-
-class Reader:
-    """Answers cards like the firmware and writes its reviews.log."""
-
-    def __init__(self, sd: str, export_id: str):
-        self.sd, self.export_id = sd, export_id
-        export = json.load(open(os.path.join(sd, "anki", "export.json")))
-        self.lib = akffi.load_lib()
-        self.cfg = fmt.akconfig(export["presets"][0])
-        self.cutoff = fmt.akcutoff(export)
-        raw = open(os.path.join(sd, "anki", "cards.bin"), "rb").read()
-        self.cards = {}
-        for i in range(len(raw) // fmt.RECORD_SIZE):
-            a = fmt.akcard_from_bytes(raw[i * fmt.RECORD_SIZE:i * fmt.RECORD_SIZE + C.sizeof(akffi.AkCard)])
-            self.cards[a.id] = a
-        self.lines: list[str] = []
-        self.seq = 0
-
-    def answer(self, cid: int, rating: int, at_ms: int) -> None:
-        t = akffi.AkTiming()
-        self.lib.h_timing(C.byref(self.cutoff), at_ms // 1000, -time.localtime(at_ms // 1000).tm_gmtoff // 60,
-                          C.byref(t))
-        out, rl = akffi.AkCard(), akffi.AkRevlog()
-        assert self.lib.h_answer(C.byref(self.cards[cid]), C.byref(self.cfg), C.byref(t), rating, at_ms, 3000,
-                                 C.byref(out), C.byref(rl)) == 0
-        self.seq += 1
-        self.lines.append(log_line(self.export_id, self.seq, rating, at_ms, 3000, out, rl))
-        self.cards[cid] = out
-
-    def write(self, extra: str = "") -> None:
-        with open(os.path.join(self.sd, "anki", "reviews.log"), "w") as f:
-            f.write("".join(self.lines) + extra)
 
 
 def main() -> int:
@@ -165,23 +134,22 @@ def main() -> int:
     check(col.get_card(a).user_flag() == 3, "Anki's change wins over a reader flag (A)")
     check(col.get_card(b).user_flag() == 3, "Anki's flag wins over a reader flag, same card time (B)")
     check(col.get_card(c).user_flag() == 1, "reader flag on a card unchanged in Anki (C)")
-    check(res3.flags == 1 and res3.revlog_only == 2, f"flag counts ({res3})")
+    # B's line sets what the reader already had (no flag): not a change made there.
+    check(res3.flags == 1 and res3.revlog_only == 1, f"flag counts ({res3})")
 
-    # A log already merged that is back as reviews.log (the reader kept it when
-    # the Sync had no decks to send) does not block the next export.
-    merged_log = [n for n in os.listdir(os.path.join(sd, "anki")) if n.startswith(f"reviews.merged-{rep3.export_id}")]
-    shutil.copy(os.path.join(sd, "anki", merged_log[0]), os.path.join(sd, "anki", "reviews.log"))
+    # A merged log still on the reader (the sync stopped before removing it) does not
+    # block the next export.
+    check(os.path.exists(os.path.join(sd, "anki", "reviews.log")), "the merged log is still there")
     try:
         export_decks(col, [did], sd, state)
     except ExportError as e:
         check(False, f"a merged log blocked the export: {e}")
 
-    # The add-on was removed and installed again: Anki deleted user_files with the
-    # export's snapshot. The merge uses the reader's cards.bin, where the firmware
-    # rewrote each answered card (new state, mtime = answer time); flags and
-    # deletions leave a record as exported.
+    # The add-on was removed and installed again: Anki deleted user_files with this
+    # computer's record of the reader. Without it every card counts as changed on both
+    # sides: the later change wins; a flag alone (no card time) does not win.
     rep4 = export_decks(col, [did], sd, state)
-    os.remove(os.path.join(state, "exports", rep4.export_id + ".json"))
+    os.remove(os.path.join(state, "states", rep4.export_id + ".json"))
     reader = Reader(sd, rep4.export_id)
     t1 = int(time.time() * 1000) + 5000
     x, y, z, w = cids[0], cids[1], cids[3], cids[4]
@@ -189,17 +157,6 @@ def main() -> int:
     reader.answer(y, 3, t1 + 1000)   # changed in Anki after the answer -> Anki's state
     reader.write(f"F,{rep4.export_id},3,{z},0,{t1 + 2000}\n")  # flag only on z; w untouched
     reader.seq = 3
-    cards_path = os.path.join(sd, "anki", "cards.bin")
-    raw = bytearray(open(cards_path, "rb").read())
-    for i in range(len(raw) // fmt.RECORD_SIZE):
-        rec = raw[i * fmt.RECORD_SIZE:(i + 1) * fmt.RECORD_SIZE]
-        cid = fmt.akcard_from_bytes(bytes(rec)).id
-        if cid in (x, y):  # as AnkiReviewActivity writes an answered card
-            tail = list(fmt.RECORD_TAIL.unpack(bytes(rec[-fmt.RECORD_TAIL.size:])))
-            tail[4] = (t1 if cid == x else t1 + 1000) // 1000
-            raw[i * fmt.RECORD_SIZE:(i + 1) * fmt.RECORD_SIZE] = (fmt.akcard_bytes(reader.cards[cid])
-                                                                  + fmt.RECORD_TAIL.pack(*tail))
-    open(cards_path, "wb").write(raw)
     cy = col.get_card(y)
     cy.due += 7
     col.update_card(cy)
@@ -208,14 +165,14 @@ def main() -> int:
     w_before = fmt.akcard_from_card(col.get_card(w))
     res4 = merge_log(col, sd, state)
     print(res4)
-    check(any("no record of the export" in n for n in res4.notes), "missing snapshot: the reader's cards.bin used")
+    check(any("no record of the export" in n for n in res4.notes), "missing record: said so")
     gx = fmt.akcard_from_card(col.get_card(x))
     check((gx.due, gx.reps, gx.interval) == (reader.cards[x].due, reader.cards[x].reps, reader.cards[x].interval),
           "no snapshot: reader's answer applied (unchanged in Anki)")
     gy = fmt.akcard_from_card(col.get_card(y))
-    check((gy.due, gy.reps) == (anki_y.due, anki_y.reps) and res4.revlog_only == 1,
-          "no snapshot: Anki's later change kept")
-    check(col.get_card(z).user_flag() == 0 and res4.flags == 1, "no snapshot: the reader's flag applied")
+    check((gy.due, gy.reps) == (anki_y.due, anki_y.reps) and res4.revlog_only == 2,
+          f"no snapshot: Anki's later change kept ({res4})")
+    check(col.get_card(z).user_flag() == 1 and res4.flags == 0, "no snapshot: a flag alone leaves Anki's card")
     check(bytes(fmt.akcard_from_card(col.get_card(w))) == bytes(w_before), "no snapshot: untouched card unchanged")
 
     # The same reader synced from another profile (no snapshot there, none of its
@@ -223,7 +180,7 @@ def main() -> int:
     from anki.collection import Collection
     other = Collection(os.path.join(tmp, "other.anki2"))
     rep6 = export_decks(col, [did], sd, state)
-    os.remove(os.path.join(state, "exports", rep6.export_id + ".json"))
+    os.remove(os.path.join(state, "states", rep6.export_id + ".json"))
     open(os.path.join(sd, "anki", "reviews.log"), "w").write(f"F,{rep6.export_id},1,{x},1,{t1 + 9000}\n")
     for case in ("export.json names the collection", "exported before 1.3.1 (no collection id)"):
         if case.startswith("exported before"):
@@ -241,7 +198,7 @@ def main() -> int:
     # refused by the collection id: here a copy of the collection with another id.
     os.remove(os.path.join(sd, "anki", "reviews.log"))
     rep7 = export_decks(col, [did], sd, state)
-    os.remove(os.path.join(state, "exports", rep7.export_id + ".json"))
+    os.remove(os.path.join(state, "states", rep7.export_id + ".json"))
     open(os.path.join(sd, "anki", "reviews.log"), "w").write(f"F,{rep7.export_id},1,{x},1,{t1 + 9000}\n")
     other.close()
     col.close()
@@ -258,16 +215,20 @@ def main() -> int:
     other.close()
     os.remove(os.path.join(sd, "anki", "reviews.log"))
 
-    # A reader's card file from another export is refused, the collection untouched.
+    # Lines of an export that is no longer on the reader (they were merged before it was
+    # replaced; the reader skips them too) are not merged again: kept in the log on the
+    # computer, marked as not merged.
     rep5 = export_decks(col, [did], sd, state)
-    os.remove(os.path.join(state, "exports", rep5.export_id + ".json"))
+    col.set_user_flag_for_cards(0, [x])
     open(os.path.join(sd, "anki", "reviews.log"), "w").write(
-        f"F,{rep4.export_id},1,{x},1,{t1 + 9000}\n")
-    try:
-        merge_log(col, sd, state)
-        check(False, "a log of another export was merged without its snapshot")
-    except RuntimeError as e:
-        check("another export" in str(e), f"other export refused: {e}")
+        f"F,{rep4.export_id},1,{x},1,{t1 + 9000}\nF,{rep5.export_id},1,{w},1,{t1 + 9500}\n")
+    res5 = merge_log(col, sd, state)
+    check(res5.flags == 1 and col.get_card(x).user_flag() == 0 and col.get_card(w).user_flag() == 1,
+          f"only the current export's lines are merged ({res5})")
+    kept = sorted(os.listdir(os.path.join(state, "logs")))
+    text = open(os.path.join(state, "logs", [n for n in kept if rep5.export_id in n][-1])).read()
+    check(text.splitlines()[0].startswith("#F," + rep4.export_id) and text.splitlines()[1].startswith("F,"),
+          f"the other export's line is kept, marked: {text!r}")
 
     col.close()
     print("PASS" if ok else "FAILED")

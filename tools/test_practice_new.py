@@ -80,8 +80,11 @@ def practice_round(sd: str, before: list[str]) -> list[str]:
 def main() -> int:
     tmp = tempfile.mkdtemp()
     sd = build(tmp)
-    deck = json.loads((Path(sd) / "anki" / "export.json").read_text())["decks"][0]
-    check(len(deck["mistakes"]) == 2, "the export lists Anki's mistake (n1) and its studied new card (n0) once each", deck)
+    deck = json.loads((Path(sd) / "anki" / "state.json").read_text())["decks"][0]
+    check(len(deck["mistakes"]) == 2, "the export's state.json lists Anki's mistake (n1) and its studied new card "
+          "(n0) once each", deck)
+    check("mistakes" not in json.loads((Path(sd) / "anki" / "export.json").read_text())["decks"][0],
+          "export.json holds nothing of today", None)
 
     # On the reader: Good on the new cards n2..n5, then Undo the last one and leave.
     shown = run(sd, ["ENTER", "ENTER"] + [GOOD, GOOD] * 4 + [UNDO] + LEAVE)

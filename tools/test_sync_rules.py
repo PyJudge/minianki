@@ -1,0 +1,389 @@
+"""The rules of a 1.1.0 sync (docs/DESIGN.md section 6), one by one:
+
+1. the reader's files: export.json holds nothing of today, state.json all of it;
+2. only the decks that changed are made again; the others' folders, practice progress
+   and buried notes stay;
+3. checks before anything changes: firmware version, the reader's day against Anki's
+   (time zone), unreadable files;
+4. reviews the collection lost (rolled back) are found in the kept logs and added
+   again, or declined once;
+5. logs and backups are kept to a number;
+6. a reader and computer left by miniAnki 1.0.x (file layout 4, merged logs on the
+   reader, the merge record in the collection) are taken over;
+7. an export interrupted while it is swapped in is finished or dropped.
+
+    QT_QPA_PLATFORM=offscreen python tools/test_sync_rules.py      (Anki oracle venv)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from test_merge import FIRMWARE, Reader, log_line  # noqa: E402
+from test_resend import Setup  # noqa: E402
+from x4proanki import backup, checks, exporter, fmt, readerdecks, readerstate  # noqa: E402
+from x4proanki.exporter import compare, export_decks, restore_interrupted  # noqa: E402
+from x4proanki.merger import merge_log, missing_reviews  # noqa: E402
+
+ok = True
+
+
+def check(cond: bool, msg: str, seen=None) -> None:
+    global ok
+    ok &= bool(cond)
+    print(("ok   " if cond else "FAIL ") + msg + ("" if cond else f": {seen}"))
+
+
+def read(sd: str, name: str) -> dict:
+    return json.load(open(os.path.join(sd, "anki", name)))
+
+
+def two_decks() -> tuple[Setup, int, int, list[int], list[int]]:
+    """Decks P::A and P::B (two-card notes, bury new on) under P, exported with root P."""
+    s = Setup(n=0)
+    a, b = s.col.decks.id("P::A"), s.col.decks.id("P::B")
+    conf = s.col.decks.config_dict_for_deck_id(a)
+    conf["new"]["bury"] = True
+    s.col.decks.update_config(conf)
+    for d in (a, b):
+        for i in range(3):
+            note = s.col.new_note(s.col.models.by_name("Basic (and reversed card)"))
+            note["Front"], note["Back"] = f"f{d % 9}{i}", f"b{d % 9}{i}"
+            s.col.add_note(note, d)
+    time.sleep(1.1)
+    s.did = s.col.decks.id("P")
+    s.export()
+    return s, a, b, sorted(s.col.find_cards('"deck:P::A"')), sorted(s.col.find_cards('"deck:P::B"'))
+
+
+def main() -> int:
+    # 1. export.json: what does not change. state.json: today, written by the add-on.
+    s, a, b, acids, bcids = two_decks()
+    ex, st = read(s.sd, "export.json"), read(s.sd, "state.json")
+    check(ex["version"] == 5 and [d["name"] for d in ex["decks"]] == ["P", "P::A", "P::B"]
+          and [d["count"] for d in ex["decks"]] == [0, 6, 6], "export.json lists the decks", ex["decks"])
+    check(not any(k in d for d in ex["decks"] for k in ("new_done", "rev_done", "mistakes", "first")),
+          "export.json holds nothing of today")
+    check(st["export_id"] == ex["export_id"] and st["day"] == s.col.sched.today and len(st["decks"]) == 3
+          and all(d == {"new": 0, "rev": 0, "mistakes": []} for d in st["decks"]), "state.json starts the day", st)
+    decks = os.path.join(s.sd, "anki", "decks")
+    check(sorted(os.listdir(decks)) == sorted([str(a), str(b)]) and not os.path.exists(os.path.join(
+        s.sd, "anki", "cards.bin")), "a folder per deck with cards, none for the parent", os.listdir(decks))
+
+    # 2. The reader studies A (a sibling is buried there, a card is practised) and B is
+    # edited in Anki: only B is made again. A's folder is untouched; A's buried note
+    # and practice progress stay in the new state.json; today's counts are Anki's.
+    reader = Reader(s.sd)
+    now = int(time.time() * 1000)
+    reader.answer(acids[0], 1, now + 1000)  # Again: a mistake, practised below
+    reader.write(bury=[(s.nid(acids[0]), 1)])
+    state_path = os.path.join(s.sd, "anki", "state.json")
+    st = json.load(open(state_path))
+    a_order = [c for c in readerstate.load(s.state, ex["export_id"])["decks"][str(a)]["cards"]]
+    st["decks"][1].update(mistakes=[a_order.index(acids[0])], practiced=[a_order.index(acids[0])])
+    json.dump(st, open(state_path, "w"))
+    a_cards = os.path.join(decks, str(a), "cards.bin")
+    open(a_cards, "r+b").write(b"\x07")  # the reader's own write
+    a_inode = os.stat(a_cards).st_ino
+    note = s.col.get_card(bcids[0]).note()
+    note["Back"] = "edited"
+    s.col.update_note(note)
+    rep = s.merge()
+    check(rep.reviews == 1 and s.col.get_card(acids[1]).queue == -2, "merged: the sibling is buried in Anki", rep)
+    ch = compare(s.col, s.sd, s.state, [s.did], [])
+    check(ch.decks == {b} and not ch.full and ch.reasons ==
+          ["notes or note types (templates, styling) edited in Anki, for 2 cards"], "only B differs", (ch.decks, ch.reasons))
+    exp = export_decks(s.col, [s.did], s.sd, s.state, changes=ch)
+    check(exp.remade == [b] and exp.converted == 6 and exp.cards == 12, "only B is made again", exp)
+    check(os.stat(a_cards).st_ino == a_inode and open(a_cards, "rb").read(1) == b"\x07",
+          "A's folder is left as the reader has it")
+    ex2, st2 = read(s.sd, "export.json"), read(s.sd, "state.json")
+    check(ex2["export_id"] != ex["export_id"] and st2["export_id"] == ex2["export_id"], "a new export id")
+    check(st2["decks"][1] == {"new": 1, "rev": 0, "mistakes": [a_order.index(acids[0])],
+                              "practiced": [a_order.index(acids[0])]} and st2["decks"][0]["new"] == 1,
+          "A's count, practice list and progress are in the new state.json", st2["decks"])
+    check(st2.get("buried") == [s.nid(acids[0]) * 8 + 1], "A's buried note stays buried on the reader", st2.get("buried"))
+    check(not os.path.exists(os.path.join(s.sd, "anki", "reviews.log")), "the merged log is gone from the card")
+    check(s.why() == [], "and nothing is left to send", s.why())
+    # A deck made again carries Anki's buried cards in its own records; the note leaves the list.
+    note = s.col.get_card(acids[2]).note()
+    note["Back"] = "edited too"
+    s.col.update_note(note)
+    ch = compare(s.col, s.sd, s.state, [s.did], [])
+    export_decks(s.col, [s.did], s.sd, s.state, changes=ch)
+    from test_merge import reader_cards
+    check(ch.decks == {a} and reader_cards(s.sd)[acids[1]].queue == -2 and "buried" not in read(s.sd, "state.json")
+          and s.why() == [], "A made again: its buried card is in its records", (ch.decks, s.why()))
+
+    # 3. Checks before anything changes.
+    mine = fmt.addon_version()
+    major, minor = map(int, mine.split(".")[:2])
+    for version, good in ((f"2.1.0-minianki{mine}-abc", True), (f"2.1.0-minianki{major}.{minor}.9-abc", True),
+                          (f"2.1.0-minianki{major}.{minor - 1}.5-abc", False),
+                          (f"2.1.0-minianki{major}.{minor + 1}.0-abc", False), ("2.1.0-rc", False), ("", False)):
+        check((fmt.firmware_problem(version) is None) == good, f"firmware {version!r}: {'fits' if good else 'stops'}",
+              fmt.firmware_problem(version))
+    check("Update the add-on" in fmt.firmware_problem(f"x-minianki{major}.{minor + 1}.0-y"), "newer firmware: update the add-on")
+    s = Setup()
+    reader = Reader(s.sd)
+    reader.answer(s.cids[0], 3, int(time.time() * 1000))
+    reader.write()  # state.json: fw = this version, one new card today
+    checks.before_sync(s.col, s.sd, s.state)
+    check(True, "SD card folder with this firmware's mark: goes on")
+    st = read(s.sd, "state.json")
+    json.dump({**st, "fw": "2.1.0-minianki1.0.1-abc"}, open(os.path.join(s.sd, "anki", "state.json"), "w"))
+    try:
+        checks.before_sync(s.col, s.sd, s.state)
+        check(False, "SD card folder with an older firmware's mark did not stop")
+    except checks.StopSync as e:
+        check("firmware" in str(e), "SD card folder: the firmware's mark in state.json is checked", e)
+    json.dump({k: v for k, v in st.items() if k != "fw"}, open(os.path.join(s.sd, "anki", "state.json"), "w"))
+    checks.before_sync(s.col, s.sd, s.state)
+    check(True, "SD card folder without a mark: only the files are checked")
+    # The day: the reader counted its last answer on another day than Anki gives that time.
+    json.dump({**st, "day": st["day"] - 1}, open(os.path.join(s.sd, "anki", "state.json"), "w"))
+    try:
+        checks.before_sync(s.col, s.sd, s.state)
+        check(False, "another day on the reader did not stop the sync")
+    except checks.StopSync as e:
+        check("time zone" in str(e) and "Nothing was changed" in str(e), "another day on the reader: stops", e)
+    check(s.col.db.scalar("select count() from revlog") == 0 and os.path.exists(os.path.join(
+        s.sd, "anki", "reviews.log")), "nothing merged, the log stays")
+    checks.before_sync(s.col, s.sd, s.state)
+    check(True, "the same answer does not stop the next sync (the reader cannot take its day back)")
+    zero = {**st, "day": st["day"] - 1, "decks": [{"new": 0, "rev": 0, "mistakes": []}]}
+    os.remove(os.path.join(s.state, "clock-told.txt"))
+    json.dump(zero, open(os.path.join(s.sd, "anki", "state.json"), "w"))
+    checks.before_sync(s.col, s.sd, s.state)
+    check(True, "nothing counted today: the day is not judged")
+    # Unreadable files.
+    open(os.path.join(s.sd, "anki", "state.json"), "w").write("{cut")
+    checks.before_sync(s.col, s.sd, s.state)
+    check(True, "a damaged state.json (today's counts only) does not stop the sync")
+    good = open(os.path.join(s.sd, "anki", "export.json")).read()
+    open(os.path.join(s.sd, "anki", "export.json"), "w").write(good[:50])
+    try:
+        checks.before_sync(s.col, s.sd, s.state)
+        check(False, "an unreadable export.json did not stop the sync")
+    except checks.StopSync as e:
+        check("cannot be read" in str(e), "unreadable export.json: stops", e)
+    open(os.path.join(s.sd, "anki", "export.json"), "w").write(good)
+    open(os.path.join(s.sd, "anki", "reviews.log"), "a").write(f"Q,{s.rep.export_id},9,1\n")
+    try:
+        checks.before_sync(s.col, s.sd, s.state)
+        check(False, "a log of a newer firmware did not stop the sync")
+    except checks.StopSync as e:
+        check("Update the add-on" in str(e), "a log with records of a newer firmware: stops", e)
+
+    # 4. The collection rolled back after a merge (a backup restored): the kept log
+    # holds reviews Anki no longer has.
+    from anki.collection import Collection
+
+    def rolled_back() -> tuple[Setup, list[str]]:
+        s = Setup()
+        s.col.close()
+        shutil.copy(os.path.join(s.tmp, "c.anki2"), os.path.join(s.tmp, "before.anki2"))
+        s.col = Collection(os.path.join(s.tmp, "c.anki2"))
+        s.reader_answers([s.cids[0], s.cids[1]])
+        s.merge()
+        check(missing_reviews(s.col, s.state) == (0, []) and s.why() == [], "after the merge: nothing lost, nothing to send")
+        exporter.finish_sync(s.sd)  # the sync ended: the log left the reader
+        s.col.close()
+        shutil.copy(os.path.join(s.tmp, "before.anki2"), os.path.join(s.tmp, "c.anki2"))
+        s.col = Collection(os.path.join(s.tmp, "c.anki2"))
+        n, paths = missing_reviews(s.col, s.state)
+        check(n == 2 and len(paths) == 1, "collection restored from before the merge: 2 reviews are missing", (n, paths))
+        return s, paths
+
+    s, paths = rolled_back()
+    rep = s.merge(readd=paths)  # "Add them again"
+    got = fmt.akcard_from_card(s.col.get_card(s.cids[0]))
+    want = readerstate.record(readerstate.load(s.state, s.rep.export_id)["cards"][str(s.cids[0])])
+    check(rep.readded == 2 and rep.reviews == 2 and rep.applied == 2 and fmt.same_schedule(got, want),
+          "added again: the reviews and the reader's card states are back", rep)
+    check(s.col.decks.get(s.did)["newToday"][1] == 2, "and counted for today again", s.col.decks.get(s.did)["newToday"])
+    check(missing_reviews(s.col, s.state) == (0, []) and s.why() == [], "nothing missing, nothing to send", s.why())
+    s, paths = rolled_back()
+    readerstate.decline(paths)  # "Do not add"
+    check(missing_reviews(s.col, s.state) == (0, []), "declined: not asked again")
+    check(os.path.exists(paths[0][:-4] + ".declined.log"), "the declined log is still kept")
+    s.merge()
+    why = s.why()
+    check(any("cards added or changed" in w for w in why), "declined: Anki's (older) state goes to the reader", why)
+
+    # 5. Logs and backups are kept to a number.
+    s = Setup()
+    for i in range(5):
+        s.reader_answers([s.cids[i % 4]])
+        s.merge(keep_logs=3)
+        exporter.finish_sync(s.sd)
+    logs = sorted(os.listdir(os.path.join(s.state, "logs")))
+    check(len(logs) == 3 and all(s.rep.export_id in n for n in logs), "merged logs: the newest keep_logs stay", logs)
+    for i in range(readerstate.KEEP_LOGS + 3):
+        readerstate.archive_log(s.state, "c", "e", f"A,line {i}\n")
+        os.utime(os.path.join(s.state, "logs"), None)
+    check(len(os.listdir(os.path.join(s.state, "logs"))) == readerstate.KEEP_LOGS == 30, "by default 30 logs")
+    folder = backup.collection_backup_folder(os.path.join(s.tmp, "backups"))
+    os.makedirs(folder)
+    for i in range(34):
+        name = f"backup-2026-12-{1 + i // 24:02d}-{i % 24:02d}.00.00.colpkg"
+        open(os.path.join(folder, name), "w").close()
+        os.utime(os.path.join(folder, name), (1_800_000_000 + i, 1_800_000_000 + i))
+    open(os.path.join(os.path.dirname(folder), "backup-anki-own.colpkg"), "w").close()
+    gone = backup.prune_collection_backups(folder)
+    left = sorted(os.listdir(folder))
+    check(len(left) == backup.KEEP_BACKUPS == 30 and len(gone) == 4 and left[0] == "backup-2026-12-01-04.00.00.colpkg",
+          "collection backups: the newest 30 of the add-on's own stay", (len(left), gone))
+    check(os.path.exists(os.path.join(os.path.dirname(folder), "backup-anki-own.colpkg")), "Anki's own backups are not touched")
+
+    # 6. Taking over from miniAnki 1.0.x: a file layout 4 export with a merged log on the
+    # reader, its snapshot on the computer and the merge record in the collection.
+    s = Setup()
+    old_id = "0123456789abcdef"
+    sd = os.path.join(s.tmp, "old-sd")
+    anki = os.path.join(sd, "anki")
+    os.makedirs(os.path.join(anki, "media"))
+    now = int(time.time() * 1000)
+    snap_cards, recs = {}, b""
+    for i, cid in enumerate(s.cids):
+        card = s.col.get_card(cid)
+        ak = fmt.akcard_from_card(card)
+        recs += fmt.record_bytes(ak, card.nid, 0, 0, 0, card.mod, card.ord)
+        snap_cards[str(cid)] = {"mod": card.mod, "nid": card.nid, "did": card.did, "flag": 0,
+                                "rec": fmt.akcard_bytes(ak).hex()}
+    new_export = read(s.sd, "export.json")
+    old_export = {**{k: v for k, v in new_export.items() if k != "decks"}, "version": 4, "export_id": old_id,
+                  "decks": [{"id": s.did, "name": "T", "mistakes": [], "preset": 0, "first": 0, "count": 4,
+                             "new_done": 0, "rev_done": 0, "new_limit": None, "rev_limit": None,
+                             "new_limit_today": None, "rev_limit_today": None}]}
+    json.dump(old_export, open(os.path.join(anki, "export.json"), "w"))
+    open(os.path.join(anki, "cards.bin"), "wb").write(recs)
+    open(os.path.join(anki, "text.bin"), "wb").write(b"\0" * 48)
+    open(os.path.join(anki, "media", "0123456789abcdef.png"), "wb").write(b"png")
+    json.dump({"export_id": old_id, "seq": 1, "day": new_export["today"], "decks": [{"new": 1, "rev": 0, "mistakes": []}]},
+              open(os.path.join(anki, "state.json"), "w"))
+    os.makedirs(os.path.join(s.state, "exports"))
+    json.dump({"export": old_export, "cards": snap_cards, "notes": {}, "notetypes": {}, "converter": "x", "media": {}},
+              open(os.path.join(s.state, "exports", old_id + ".json"), "w"))
+    # 1.0.x merged the reader's first answer of card 0: Anki has it, the log stayed on the reader.
+    import ctypes as C
+    from x4proanki import akffi
+    lib = akffi.load_lib()
+    cfg, cutoff = fmt.akconfig(old_export["presets"][0]), fmt.akcutoff(old_export)
+
+    def answered(card: akffi.AkCard, seq: int, at: int) -> tuple[akffi.AkCard, str]:
+        t = akffi.AkTiming()
+        lib.h_timing(C.byref(cutoff), at // 1000, -time.localtime(at // 1000).tm_gmtoff // 60, C.byref(t))
+        out, rl = akffi.AkCard(), akffi.AkRevlog()
+        assert lib.h_answer(C.byref(card), C.byref(cfg), C.byref(t), 3, at, 3000, C.byref(out), C.byref(rl)) == 0
+        return out, log_line(old_id, seq, 3, at, 3000, out, rl)
+
+    c0 = fmt.akcard_from_card(s.col.get_card(s.cids[0]))
+    c0_first, line1 = answered(c0, 1, now - 60000)
+    open(os.path.join(anki, f"reviews.merged-{old_id}-1.log"), "w").write(line1)
+    card = s.col.get_card(s.cids[0])
+    fmt.apply_akcard_to_card(c0_first, card)
+    s.col.update_card(card)
+    p = line1.strip().split(",")
+    s.col.db.execute("insert into revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type) values (?,?,?,?,?,?,?,?,?)",
+                     now - 60000, s.cids[0], -1, 3, int(p[21]), int(p[22]), int(p[23]), 3000, int(p[24]))
+    s.col.set_config("x3anki_merged", {old_id: {"seq": 1, "mods": {str(s.cids[0]): card.mod}, "flags": {},
+                                               "rq": {str(s.cids[0]): c0_first.queue}, "merged_at": int(time.time())}})
+    # Since then on the reader: card 0 again, card 1, and a flag on card 2.
+    _c0_second, line2 = answered(c0_first, 2, now + 1000)
+    _c1, line3 = answered(fmt.akcard_from_card(s.col.get_card(s.cids[1])), 3, now + 2000)
+    open(os.path.join(anki, "reviews.log"), "w").write(line2 + line3 + f"F,{old_id},4,{s.cids[2]},1,{now + 3000}\n")
+    # The sync, as the add-on runs it.
+    restore_interrupted(sd)
+    checks.before_sync(s.col, sd, s.state)
+    rd = readerdecks.read(s.col, sd)
+    check(rd.roots == [s.did], "1.0.x export: its decks are read", rd)
+    rep = merge_log(s.col, sd, s.state)
+    check(rep.reviews == 2 and rep.applied == 3 and rep.flags == 1 and rep.skipped_already_merged == 0,
+          "1.0.x log merged with the 1.0.x snapshot as the reader's state", rep)
+    check(s.col.db.scalar("select count() from revlog") == 3 and s.col.get_card(s.cids[2]).user_flag() == 1,
+          "its reviews and flag are in Anki, none twice")
+    check(rep.studied_today == 1, "counted today: the new card (card 0's second answer was a learning step)", rep)
+    check(s.col.get_config("x3anki_merged", None) is None, "the merge record is gone from the collection")
+    ch = compare(s.col, sd, s.state, rd.roots, rd.excluded)
+    check(ch.full and ch.reasons == ["the reader's export is in an older format"], "the decks are made again whole", ch.reasons)
+    export_decks(s.col, rd.roots, sd, s.state, excluded=rd.excluded, changes=ch)
+    check(sorted(os.listdir(anki)) == ["decks", "export.json", "state.json"] and read(sd, "export.json")["version"] == 5,
+          "the card holds the new layout only", sorted(os.listdir(anki)))
+    logs = os.listdir(os.path.join(s.state, "logs"))
+    check(f"legacy-reviews.merged-{old_id}-1.log" in logs and any(old_id in n and n[0].isdigit() for n in logs),
+          "the 1.0.x merged log and the new one are kept on the computer", logs)
+    check(not os.path.exists(os.path.join(s.state, "exports", old_id + ".json")), "the 1.0.x snapshot is dropped")
+    check(missing_reviews(s.col, s.state) == (0, []) and export_decks is not None
+          and exporter.export_needed(s.col, sd, s.state, rd.roots, rd.excluded) == [], "and the reader is up to date")
+
+    # 7. An export interrupted while it is swapped in.
+    s = Setup()
+    note = s.col.get_card(s.cids[0]).note()
+    note["Back"] = "edited"
+    s.col.update_note(note)
+    old = read(s.sd, "export.json")["export_id"]
+    real_commit = exporter._commit
+
+    def dies_at_once(_root):
+        raise OSError("card pulled out")
+
+    exporter._commit = dies_at_once
+    try:
+        export_decks(s.col, [s.did], s.sd, s.state, changes=compare(s.col, s.sd, s.state, [s.did], []))
+    except OSError:
+        pass
+    exporter._commit = real_commit
+    check(read(s.sd, "export.json")["export_id"] == old and os.path.exists(os.path.join(s.sd, "anki", "export.json.new")),
+          "stopped before the swap: the old export is whole")
+    restore_interrupted(s.sd)
+    left = [n for dp, ds, fs in os.walk(s.sd) for n in ds + fs if n.endswith(".new")]
+    check(read(s.sd, "export.json")["export_id"] == old and not left and s.why() != [],
+          "what was prepared is dropped; the next sync makes it again", left)
+    exporter._commit = dies_at_once
+    try:
+        export_decks(s.col, [s.did], s.sd, s.state, changes=compare(s.col, s.sd, s.state, [s.did], []))
+    except OSError:
+        pass
+    exporter._commit = real_commit
+    prepared = read(s.sd, "export.json.new")["export_id"]
+    os.remove(os.path.join(s.sd, "anki", "export.json"))  # the swap had begun
+    try:
+        readerdecks.read(s.col, s.sd)
+        check(False, "a half-swapped card was read as empty")
+    except readerdecks.ReaderDecksError:
+        pass
+    restore_interrupted(s.sd)
+    check(read(s.sd, "export.json")["export_id"] == prepared and s.why() == [],
+          "stopped during the swap: the next sync finishes it", s.why())
+
+    # Stopped later in the swap, after the new state.json went in: finished as well.
+    note["Back"] = "edited again"
+    s.col.update_note(note)
+    exporter._commit = dies_at_once
+    try:
+        export_decks(s.col, [s.did], s.sd, s.state, changes=compare(s.col, s.sd, s.state, [s.did], []))
+    except OSError:
+        pass
+    exporter._commit = real_commit
+    prepared = read(s.sd, "export.json.new")["export_id"]
+    os.remove(os.path.join(s.sd, "anki", "export.json"))
+    os.replace(os.path.join(s.sd, "anki", "state.json.new"), os.path.join(s.sd, "anki", "state.json"))
+    restore_interrupted(s.sd)
+    check(read(s.sd, "export.json")["export_id"] == prepared == read(s.sd, "state.json")["export_id"]
+          and s.why() == [], "stopped after state.json was swapped in: finished, with that state.json", s.why())
+
+    print("PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

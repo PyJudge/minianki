@@ -331,10 +331,12 @@ def unbury_next_day() -> bool:
         col.decks.select(did)
         sd = os.path.join(tmp, "sd")
         export_decks(col, [did], sd, os.path.join(tmp, "state"))
-        # The export's day: yesterday, so on the reader today is the next day.
+        # The day the deck's files were made: yesterday, so on the reader today is the next day.
         path = os.path.join(sd, "anki", "export.json")
         doc = json.load(open(path))
         doc["today"] -= 1
+        for d in doc["decks"]:
+            d["day"] -= 1
         json.dump(doc, open(path, "w"))
         # Anki on the next day: lastUnburied before today, so opening the collection unburies.
         col.set_config("lastUnburied", today - 1)

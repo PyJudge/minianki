@@ -3,7 +3,7 @@
 - a root takes its subdecks, also ones made later in Anki;
 - a subdeck deleted on the reader stays off; checking it again brings it back;
 - deleting a root takes it off; a deck gone from Anki is simply not there;
-- X lines count from the merged logs of the export too (a sync cut short);
+- X lines of the reader's reviews.log (it stays there until a sync ends) take decks off;
 - a 1.3.1 export: the decks chosen on this computer, else each deck with cards;
 - another collection's export is reported, not used.
 
@@ -71,16 +71,17 @@ def main() -> int:
     check(rd.included(col, r.roots, r.excluded) == [], "a deck gone from Anki is simply not there")
     col.decks.remove([later])
 
-    # From the reader's files: export.json (4) and X lines, also in a merged log.
+    # From the reader's files: export.json and the X lines of its reviews.log (those of
+    # another export, or of a log 1.0.x left there, do not count).
     sd = os.path.join(tmp, "sd")
     decks = [{"id": ids[n], "name": n, "first": 0, "count": 1} for n in ("T", "T::L", "T::L::X", "T::R", "V")]
     exp = {"version": 4, "collection": coll, "export_id": "e1", "roots": [ids["T"], ids["V"]], "excluded": [],
            "decks": decks}
-    write_export(sd, exp, {"reviews.merged-e1-7.log": "X,e1,7,1,1\n", "reviews.log": "X,e1,8,4,2\n",
-                           "reviews.merged-other-3.log": "X,other,3,3,1\n"})
+    write_export(sd, exp, {"reviews.log": "X,e1,7,1,1\nX,other,3,3,1\nX,e1,8,4,2\n",
+                           "reviews.merged-e1-3.log": "X,e1,3,3,1\n"})
     got = rd.read(col, sd)
     check(names(rd.included(col, got.roots, got.excluded)) == ["T", "T::R"],
-          f"X lines of this export, merged log included, take T::L and V off ({got})")
+          f"X lines of this export in reviews.log take T::L and V off ({got})")
 
     # A card-less root whose subdecks were all deleted on the reader goes too (the reader hides it).
     decks2 = [{"id": ids["T"], "name": "T", "first": 0, "count": 0},

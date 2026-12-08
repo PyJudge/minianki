@@ -8,7 +8,10 @@ window (aqt) around a real collection and test_wifi.py's stand-in reader:
   reader (X line) leaves with its reviews not yet in Anki; a renamed deck follows;
 - the summary says what happened, and the reviews reach Anki and the decks the reader;
 - one installed add-on syncs an X3 and an X4 Pro in turn (the Device setting), and stops
-  before reading anything when the reader on Wi-Fi is another model than the setting.
+  before reading anything when the reader on Wi-Fi is another model than the setting;
+- before changing anything it stops on a reader whose firmware is another version, and
+  (once) on a reader whose clock counts another day; reviews the collection lost are
+  offered again; "Restore the reader from a backup" puts an earlier export back.
 
     python tools/test_addon_ui.py      (Anki oracle venv)
 """
@@ -28,7 +31,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from test_merge_edges import Reader  # noqa: E402
+import test_merge  # noqa: E402
+from test_merge import Reader  # noqa: E402
 from test_wifi import FakeReader  # noqa: E402
 
 ok = True
@@ -217,7 +221,7 @@ def main() -> int:
     check(not warnings, f"first sync: no warning {warnings}")
     check(shown[-1] == [], f"the window showed no decks on the reader ({shown[-1]})")
     check(infos and "On the X4 Pro: W" in infos[0], f"summary names the deck: {infos[:1]}")
-    check(decks_on_reader() == {"W"} and export()["roots"] == [did] and export()["version"] == 4,
+    check(decks_on_reader() == {"W"} and export()["roots"] == [did] and export()["version"] == 5,
           f"the reader has W, root {export().get('roots')}")
     check(op_threads and MAIN not in op_threads, f"{len(op_threads)} steps ran off the main thread")
     check(slowest_main < 0.3, f"longest main-thread callback {slowest_main:.2f} s")
@@ -234,13 +238,13 @@ def main() -> int:
         reader.answer(cid, 3, now + i * 1000)
     reader.write()
     col.decks.rename(col.decks.get(did), "W renamed")
-    shutil.rmtree(os.path.join(mw.addonManager.addonsFolder("x4proanki"), "user_files", "test", "exports"))
+    shutil.rmtree(os.path.join(mw.addonManager.addonsFolder("x4proanki"), "user_files", "test", "states"))
     sync([])
     check(not warnings, f"sync: no warning {warnings}")
     check(shown[-1] == [did], f"the window listed W as on the reader ({shown[-1]})")
     check(infos and "Added 2 reviews from the X4 Pro" in infos[0], f"sync summary: {infos[:1]}")
     check(col.db.scalar("select count() from revlog") == 2, "two reviews in Anki")
-    check("no record of the export" in infos[0], "summary says the reader's card file was used")
+    check("no record of the export" in infos[0], "summary says this computer had no record of the export")
     check(decks_on_reader() == {"W renamed"}, f"the renamed deck went back to the reader ({decks_on_reader()})")
     check("✓ Added 2 reviews to Anki" in "\n".join(labels), "progress lists the merge as done")
     check(col.decks.get(did)["newToday"][1] == 2, "the reader's two new cards count toward Anki's daily limit")
@@ -278,15 +282,16 @@ def main() -> int:
     sync([vid])
     check(decks_on_reader() == {"W renamed", "V"}, f"V back on the reader ({decks_on_reader()})")
 
-    # 6. A log with nothing but a deck deletion: V goes, and the retired log is named by
-    # the X line's seq (not -0, which a second such log would overwrite).
+    # 6. A log with nothing but a deck deletion: V goes, and the log is kept on the computer.
     eid = export()["export_id"]
     vindex = [d["name"] for d in export()["decks"]].index("V")
     with open(os.path.join(sd, "anki", "reviews.log"), "w") as f:
         f.write(f"X,{eid},7,{vindex},{int(time.time() * 1000)}\n")
     sync([])
     check(not warnings and decks_on_reader() == {"W renamed"}, f"X-only log: V left ({decks_on_reader()} {warnings})")
-    check(f"reviews.merged-{eid}-7.log" in os.listdir(os.path.join(sd, "anki")), "the X-only log kept as merged-<id>-7")
+    logs = os.path.join(mw.addonManager.addonsFolder("x4proanki"), "user_files", "test", "logs")
+    check(not [n for n in os.listdir(os.path.join(sd, "anki")) if n.startswith("reviews")]
+          and any(eid in n for n in os.listdir(logs)), "the X-only log left the reader and is kept on the computer")
 
     # 7. Device = X3 while the X4 Pro is on Wi-Fi: stops once the reader is found,
     # before anything is read or written.
@@ -339,6 +344,84 @@ def main() -> int:
     sync([])
     check(warnings == ["The SD card was written for an X3, but Device is set to X4. Nothing was changed. "
                        "Choose X3 and sync again."], f"SD card mismatch: {warnings}")
+    addon._pick_target = lambda *a: "wifi"
+    mw.config["device"] = "x4pro"
+
+    def reader_files() -> dict:
+        return {os.path.relpath(os.path.join(dp, f), sd): open(os.path.join(dp, f), "rb").read()
+                for dp, _ds, fs in os.walk(sd) for f in fs}
+
+    # 10. The reader runs an older firmware: stops before changing anything, says to update it.
+    reader = Reader(sd, export()["export_id"])
+    reader.seq = 300
+    reader.answer(cids[1], 3, int(time.time() * 1000) + 30000)
+    reader.write()
+    before, revs = reader_files(), col.db.scalar("select count() from revlog")
+    FakeReader.version = "2.1.0-minianki1.0.1-abc1234"
+    sync([])
+    check(len(warnings) == 1 and "firmware 1.0.1" in warnings[0] and "Update the reader's firmware" in warnings[0],
+          f"older firmware: {warnings}")
+    FakeReader.version = "2.1.0-rc"  # not the miniAnki firmware at all
+    sync([])
+    check(len(warnings) == 1 and "does not run the miniAnki firmware" in warnings[0], f"other firmware: {warnings}")
+    check(reader_files() == before and col.db.scalar("select count() from revlog") == revs,
+          "firmware mismatch: nothing changed on the reader or in Anki")
+    FakeReader.version = test_merge.FIRMWARE
+
+    # 11. The reader counts its last answer on another day than Anki (its time zone is
+    # off): stops once, says to set the time zone; the next sync goes through.
+    state_path = os.path.join(sd, "anki", "state.json")
+    st = json.load(open(state_path))
+    st["day"] += 1
+    json.dump(st, open(state_path, "w"))
+    before = reader_files()
+    sync([])
+    check(len(warnings) == 1 and "time zone" in warnings[0] and "Settings > System > Clock" in warnings[0],
+          f"time zone: {warnings}")
+    check(reader_files() == before and col.db.scalar("select count() from revlog") == revs,
+          "time zone: nothing changed")
+    sync([])
+    check(not warnings and "Added 1 reviews" in (infos or [""])[0], f"the next sync goes through: {warnings} {infos[:1]}")
+    check("today's study counts" in infos[0], f"and the reader's counts are set right: {infos[:1]}")
+
+    # 12. The collection lost reviews that were merged (a backup restored): the add-on
+    # asks, and adds them again from its kept logs.
+    lost = col.db.scalar("select max(id) from revlog")
+    col.db.execute("delete from revlog where id = ?", lost)
+    asked.clear()
+    sync([])
+    check(any("no longer in Anki" in a and "1 reviews" in a for a in asked), f"asks about the lost review: {asked}")
+    check(not warnings and col.db.scalar("select 1 from revlog where id = ?", lost) == 1
+          and "added again from the add-on's logs: 1" in infos[0], f"the lost review is back: {warnings} {infos[:1]}")
+    backups = os.path.join(tmp, "addons", "backups", "miniAnki")
+    check(os.path.isdir(backups) and all(n.endswith(".colpkg") for n in os.listdir(backups)) and os.listdir(backups),
+          "collection backups are in the add-on's own folder of Anki's backups")
+
+    # 13. Restore the reader from a backup: reviews still on the reader go to Anki first,
+    # then the chosen backup's decks are on the reader, and the next sync updates them.
+    from x4proanki import backup as backup_mod
+    kept = backup_mod.reader_backups(staging)
+    check(len(kept) >= 2 and all(b["device"] in ("x4pro", "x3") for b in kept), f"reader backups kept: {len(kept)}")
+    reader = Reader(sd, export()["export_id"])
+    reader.seq = 400
+    reader.answer(cids[2], 3, int(time.time() * 1000) + 40000)
+    reader.write()
+    revs = col.db.scalar("select count() from revlog")
+    picked: list[dict] = []
+    addon._pick_backup = lambda bs: picked.append(bs[-1]) or bs[-1]  # the oldest of this reader's
+    infos.clear()
+    warnings.clear()
+    addon.on_restore()
+    run_main_loop()
+    check(not warnings and infos and "backup" in infos[0], f"restore: {warnings} {infos[:1]}")
+    check(col.db.scalar("select count() from revlog") == revs + 1, "the reader's answer reached Anki before the restore")
+    check(picked and export()["export_id"] == picked[0]["export_id"], "the reader has the backup's export")
+    check(not os.path.exists(os.path.join(sd, "anki", "reviews.log")), "the merged log left the reader")
+    sync([])
+    check(not warnings and "Exported again because" in infos[0] and export()["export_id"] != picked[0]["export_id"],
+          f"the next sync brings the restored decks up to date: {warnings} {infos[:1]}")
+    sync([])
+    check(not warnings and "unchanged" in infos[0], f"then nothing is left to do: {warnings} {infos[:1]}")
     srv.shutdown()
     col.close()
     print("PASS" if ok else "FAILED")

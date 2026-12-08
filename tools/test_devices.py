@@ -7,6 +7,7 @@ merge takes the reviews of any device's export.
 
 from __future__ import annotations
 
+import glob
 import json
 import os
 import sys
@@ -54,8 +55,10 @@ def main() -> int:
         export_decks(col, [did], sd, os.path.join(tmp, f"state-{device}"), device=device)
         export = json.load(open(os.path.join(sd, "anki", "export.json")))
         check(export["device"] == device, f"{label}: export.json device {export['device']}")
-        pngs = [f for f in os.listdir(os.path.join(sd, "anki", "media")) if f.endswith(".png")]
-        w = QImage(os.path.join(sd, "anki", "media", pngs[0])).width() if pngs else 0
+        # A deck's images are in its folder, each in the subfolder of its name's first two characters.
+        pngs = glob.glob(os.path.join(sd, "anki", "decks", str(did), "??", "*.png"))
+        check(all(os.path.basename(os.path.dirname(p)) == os.path.basename(p)[:2] for p in pngs), f"{label}: bucketed")
+        w = QImage(pngs[0]).width() if pngs else 0
         check(w == width, f"{label}: the 1000 px image is {w} px wide (card text width {width})")
         # The reader answers; the same merge takes it whatever the device.
         reader = Reader(sd, export["export_id"])

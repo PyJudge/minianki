@@ -22,6 +22,94 @@ from x4proanki.exporter import export_decks  # noqa: E402
 from x4proanki.merger import merge_log  # noqa: E402
 
 
+def reader_cards(sd: str, decks_of: dict | None = None) -> dict:
+    """The cards on the reader, by card id (every deck folder's cards.bin). `decks_of`
+    is filled with card id -> deck id."""
+    out = {}
+    decks = os.path.join(sd, "anki", "decks")
+    for did in sorted(os.listdir(decks)) if os.path.isdir(decks) else []:
+        raw = open(os.path.join(decks, did, "cards.bin"), "rb").read()
+        for i in range(len(raw) // fmt.RECORD_SIZE):
+            a = fmt.akcard_from_bytes(raw[i * fmt.RECORD_SIZE:(i + 1) * fmt.RECORD_SIZE])
+            out[a.id] = a
+            if decks_of is not None:
+                decks_of[a.id] = int(did)
+    return out
+
+
+FIRMWARE = "2.1.0-minianki" + (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip() + "-test"
+
+
+class Reader:
+    """Answers cards like the firmware: writes reviews.log, and state.json with today's
+    counts (the deck and its parents, as AnkiStore.cpp noteAnswer) and buried notes."""
+
+    def __init__(self, sd: str, export_id: str | None = None):
+        self.sd = sd
+        self.export = json.load(open(os.path.join(sd, "anki", "export.json")))
+        self.export_id = export_id or self.export["export_id"]
+        self.lib = akffi.load_lib()
+        self.cutoff = fmt.akcutoff(self.export)
+        self.deck_of: dict = {}
+        self.cards = reader_cards(sd, self.deck_of)
+        self.lines: list[str] = []
+        self.counted: list[tuple[int, int, int]] = []  # (deck index, queue answered from, day)
+        self.seq = 0
+        self.last_ms = 0
+
+    def _deck_index(self, cid: int) -> int:
+        return [d["id"] for d in self.export["decks"]].index(self.deck_of[cid])
+
+    def answer(self, cid: int, rating: int, at_ms: int, taken: int = 3000, leech: bool = False) -> None:
+        t = akffi.AkTiming()
+        self.lib.h_timing(C.byref(self.cutoff), at_ms // 1000, -time.localtime(at_ms // 1000).tm_gmtoff // 60,
+                          C.byref(t))
+        di = self._deck_index(cid)
+        cfg = fmt.akconfig(self.export["presets"][self.export["decks"][di]["preset"]])
+        out, rl = akffi.AkCard(), akffi.AkRevlog()
+        assert self.lib.h_answer(C.byref(self.cards[cid]), C.byref(cfg), C.byref(t), rating, at_ms, taken,
+                                 C.byref(out), C.byref(rl)) == 0
+        self.seq += 1
+        line = log_line(self.export_id, self.seq, rating, at_ms, taken, out, rl)
+        self.lines.append(line[:line.rindex(",")] + ",1\n" if leech else line)
+        self.counted.append((di, fmt.restored_queue(self.cards[cid]), t.days_elapsed))
+        self.cards[cid] = out
+        self.last_ms = at_ms
+
+    def undo_last(self) -> None:
+        """Takes back the last answer (a U line; its count goes too)."""
+        self.lines.append(f"U,{self.export_id},{self.seq}\n")
+        self.counted.pop()
+
+    def write(self, extra: str = "", bury: list[tuple[int, int]] = (), append: bool = False) -> None:
+        """`bury`: (note id, kinds: 1 new, 2 review, 4 interday) the answers buried."""
+        with open(os.path.join(self.sd, "anki", "reviews.log"), "a" if append else "w") as f:
+            f.write("".join(self.lines) + extra)
+        if append:
+            self.lines = []
+        path = os.path.join(self.sd, "anki", "state.json")
+        state = json.load(open(path)) if os.path.exists(path) else {}
+        decks = self.export["decks"]
+        if state.get("export_id") != self.export_id:
+            state = {"export_id": self.export_id, "day": self.export["today"],
+                     "decks": [{"new": 0, "rev": 0, "mistakes": []} for _ in decks]}
+        names = [d["name"] for d in decks]
+        for di, queue, day in self.counted:
+            if day > state["day"]:  # a new day starts empty (AnkiStore.cpp rollDay)
+                state.update(day=day, decks=[{"new": 0, "rev": 0, "mistakes": []} for _ in decks])
+                state.pop("buried", None)
+            key = "new" if queue == 0 else "rev" if queue in (2, 3) else None
+            parts = names[di].split("::")
+            for k in range(len(parts), 0, -1):
+                if key and "::".join(parts[:k]) in names:
+                    state["decks"][names.index("::".join(parts[:k]))][key] += 1
+        self.counted = []
+        if bury:
+            state["buried"] = sorted(set(state.get("buried", [])) | {nid * 8 + kinds for nid, kinds in bury})
+        state.update(seq=self.seq, fw=FIRMWARE)
+        json.dump(state, open(path, "w"))
+
+
 def log_line(export_id: str, seq: int, rating: int, at_ms: int, taken: int, c, rl) -> str:
     """AnkiStore::appendAnswer() format."""
     opt = lambda has, v: v if has else "-"  # noqa: E731
@@ -54,28 +142,14 @@ def main() -> int:
     export = json.load(open(os.path.join(sd, "anki", "export.json")))
 
     # --- the reader studies all four cards (Good) ---
-    lib = akffi.load_lib()
-    cfg = fmt.akconfig(export["presets"][0])
-    cutoff = fmt.akcutoff(export)
-    raw = open(os.path.join(sd, "anki", "cards.bin"), "rb").read()
-    n = fmt.RECORD_SIZE
-    recs = {fmt.akcard_from_bytes(raw[i * n:(i + 1) * n]).id: fmt.akcard_from_bytes(raw[i * n:(i + 1) * n])
-            for i in range(len(raw) // n)}
+    reader = Reader(sd)
     now_ms = int(time.time() * 1000)
-    lines, device_final = [], {}
     for seq, cid in enumerate(cids, 1):
-        t = akffi.AkTiming()
-        at = now_ms + seq * 1000
-        lib.h_timing(C.byref(cutoff), at // 1000, -time.localtime(at // 1000).tm_gmtoff // 60, C.byref(t))
-        out, rl = akffi.AkCard(), akffi.AkRevlog()
-        assert lib.h_answer(C.byref(recs[cid]), C.byref(cfg), C.byref(t), 3, at, 4000, C.byref(out), C.byref(rl)) == 0
-        lines.append(log_line(rep.export_id, seq, 3, at, 4000, out, rl))
-        device_final[cid] = out
+        reader.answer(cid, 3, now_ms + seq * 1000, taken=4000)
+    device_final = dict(reader.cards)
     # an undone extra answer must be ignored; a flag on card 3 must arrive
-    lines.append(lines[0].replace(f"{rep.export_id},1,", f"{rep.export_id},5,", 1))
-    lines.append(f"U,{rep.export_id},5\n")
-    lines.append(f"F,{rep.export_id},6,{cids[3]},1\n")
-    open(os.path.join(sd, "anki", "reviews.log"), "w").write("".join(lines))
+    extra = reader.lines[0].replace(f"{rep.export_id},1,", f"{rep.export_id},5,", 1)
+    reader.write(extra + f"U,{rep.export_id},5\nF,{rep.export_id},6,{cids[3]},1\n")
 
     # --- meanwhile in Anki: card 1 reviewed (Again) BEFORE the reader, card 2 suspended ---
     c1 = col.get_card(cids[1])
@@ -108,11 +182,18 @@ def main() -> int:
     check(col.db.scalar("select count() from revlog where cid=?", cids[1]) == 2, "both histories joined")
     c2 = col.get_card(cids[2])  # changed in Anki after the reader: stays suspended, history joined
     check(c2.queue == -1 and col.db.scalar("select count() from revlog where cid=?", c2.id) == 1, "Anki newer wins")
-    # idempotent: merging the same (renamed) log again changes nothing
-    os.replace(os.path.join(sd, "anki", f"reviews.merged-{rep.export_id}-6.log"),
-               os.path.join(sd, "anki", "reviews.log"))
+    # The log stays on the reader until the sync ends, and a copy is kept on the computer.
+    check(os.path.exists(os.path.join(sd, "anki", "reviews.log")), "the log stays until the sync ends")
+    kept = os.listdir(os.path.join(state, "logs"))
+    check(len(kept) == 1 and rep.export_id in kept[0], f"merged log kept on the computer: {kept}")
+    check(col.get_config("x3anki_merged", None) is None, "nothing recorded in the collection")
+    # idempotent: merging the same log again changes nothing (reviews are told by their id)
+    before = {c: bytes(fmt.akcard_from_card(col.get_card(c))) for c in cids}
     res2 = merge_log(col, sd, state, None)
     check(res2.reviews == 0 and res2.skipped_already_merged == 4 and res2.flags == 0, f"idempotent {res2}")
+    check(before == {c: bytes(fmt.akcard_from_card(col.get_card(c))) for c in cids}, "cards as they were")
+    check(len(os.listdir(os.path.join(state, "logs"))) == 1, "the same log is kept once")
+    check(col.db.scalar("select count() from revlog") == 5, "no review added twice")
 
     col.close()
     print("PASS" if ok else "FAILED")

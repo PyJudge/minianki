@@ -78,7 +78,7 @@ def build(tmp: str) -> str:
     sd = os.path.join(tmp, "sd")
     export_decks(col, [did], sd, os.path.join(tmp, "state"))
     col.close()
-    text = Path(sd, "anki", "text.bin")
+    text = Path(sd, "anki", "decks", str(did), "text.bin")
     data = text.read_bytes()
     for mark, broken in zip(MARKS, BROKEN):
         assert mark.encode() in data and len(mark) == len(broken)
@@ -237,8 +237,8 @@ def main() -> int:
 
         # 6. Image cards drawn from the add-on's .pxc, read ahead into the slots.
         sd = build_images(os.path.join(tmp, "img"))
-        pxcs = sorted(glob.glob(os.path.join(sd, "anki", "media", "*.pxc")))
-        pngs = sorted(glob.glob(os.path.join(sd, "anki", "media", "*.png")))
+        pxcs = sorted(glob.glob(os.path.join(sd, "anki", "decks", "*", "??", "*.pxc")))  # in the deck's folder
+        pngs = sorted(glob.glob(os.path.join(sd, "anki", "decks", "*", "??", "*.png")))
         ok &= check(len(pxcs) == len(pngs) == 2, f"{len(pxcs)} .pxc for {len(pngs)} images")
         written = {p: open(p, "rb").read() for p in pxcs}
         log = run_log(new_sim, sd, [GOOD, GOOD] * 3)

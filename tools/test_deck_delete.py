@@ -1,7 +1,7 @@
 """Delete deck on the reader (deck list > Menu > Delete deck): a confirmation counts the
 deck's answers not yet in Anki, then an X line goes to reviews.log and the deck and
 its subdecks disappear from the list, from studying a parent and from Today's
-mistakes, also after a restart and when the log was renamed by an unfinished sync.
+mistakes, also after a restart (the log stays on the reader until a sync ends).
 Also: an empty export (no decks) and the export versions the reader accepts.
 
     python tools/test_deck_delete.py      (Anki oracle venv; simulator_x4_pro built)
@@ -87,7 +87,7 @@ def main() -> int:
     tmp = tempfile.mkdtemp()
     sd, names = build(tmp)
     eid = export_json(sd)["export_id"]
-    check(export_json(sd)["version"] == 4, "the add-on writes a version 4 export", export_json(sd)["version"])
+    check(export_json(sd)["version"] == 5, "the add-on writes a version 5 export", export_json(sd)["version"])
     fresh = copy_sd(sd, tmp, "fresh")
     order = names  # every deck shown at first, in export order (by name)
     check(sorted(names) == ["E", "E::S", "P", "P::C1", "P::C2", "Z"], "exported decks", names)
@@ -121,16 +121,21 @@ def main() -> int:
     check(rows(shown[-1])[1:3] == ["P", "4 0 0"] and "C1-" not in shown[-1],
           "studying P counts and shows no P::C1 card", shown[-1:])
 
-    # An unfinished sync renamed the log: its X line still hides the deck.
-    renamed = copy_sd(sd, tmp, "renamed")
-    os.rename(os.path.join(renamed, "anki", "reviews.log"),
-              os.path.join(renamed, "anki", f"reviews.merged-{eid}-2.log"))
-    shown = run(renamed, ["ENTER"])
-    check("C1" not in rows(shown[-1]) and "C2" in rows(shown[-1]), "hidden by an X line in a merged log", shown[-1:])
-    # The next line on that card takes a seq after the merged log's.
-    run(renamed, ["ENTER"] + ["DOWN"] * order.index("Z") + ["ENTER", AGAIN, AGAIN] + LEAVE)
-    seqs = [ln.split(",")[2] for ln in log_lines(renamed)]
-    check(seqs == ["3"], "the seq goes on after the merged log", seqs)
+    # state.json lost: the X line in the log still hides the deck, and the next line
+    # takes a seq after the log's (a U line names the seq it cancels).
+    lost = copy_sd(sd, tmp, "lost")
+    os.remove(os.path.join(lost, "anki", "state.json"))
+    shown = run(lost, ["ENTER"])
+    check("C1" not in rows(shown[-1]) and "C2" in rows(shown[-1]), "hidden by the log's X line without state.json",
+          shown[-1:])
+    run(lost, ["ENTER"] + ["DOWN"] * order.index("Z") + ["ENTER", AGAIN, AGAIN] + LEAVE)
+    seqs = [ln.split(",")[2] for ln in log_lines(lost)]
+    check(seqs == ["1", "2", "3"], "the seq goes on after the log's", seqs)
+    # A log that miniAnki 1.0.x left on the card is not read (the add-on moves those away).
+    old = copy_sd(fresh, tmp, "old-log")
+    open(os.path.join(old, "anki", f"reviews.merged-{eid}-9.log"), "w").write(x[0] + "\n" if x else "")
+    shown = run(old, ["ENTER"])
+    check("C1" in rows(shown[-1]), "a merged log of 1.0.x on the card hides nothing", shown[-1:])
 
     # E has no cards of its own: deleting E::S hides E too.
     sub = copy_sd(fresh, tmp, "sub")
@@ -165,22 +170,16 @@ def main() -> int:
     j = export_json(empty)
     j["decks"], j["roots"], j["excluded"] = [], [], []
     json.dump(j, open(os.path.join(empty, "anki", "export.json"), "w"))
-    for f in ("cards.bin", "text.bin"):
-        open(os.path.join(empty, "anki", f), "wb").close()
+    shutil.rmtree(os.path.join(empty, "anki", "decks"))
     shown = run(empty, ["ENTER", DECK_MENU])
     check(says(shown[-2], "No decks: add them with Sync on the computer."), "an empty export loads", shown[-2:-1])
     check("Card text size" in shown[-1], "its Menu works", shown[-1:])
 
-    # Versions: 3 (no roots/excluded/id) still loads, 5 does not.
-    for version, want in ((3, "| P |"), (5, "too new")):
+    # Versions: the reader reads 5 only; an older one says to sync again (its log stays).
+    for version, want in ((4, "too old: sync again"), (6, "too new")):
         v = copy_sd(fresh, tmp, f"v{version}")
         j = export_json(v)
         j["version"] = version
-        if version == 3:
-            for key in ("roots", "excluded"):
-                j.pop(key, None)
-            for d in j["decks"]:
-                d.pop("id", None)
         json.dump(j, open(os.path.join(v, "anki", "export.json"), "w"))
         shown = run(v, ["ENTER"])
         check(want in shown[-1], f"a version {version} export: {want}", shown[-1:])
