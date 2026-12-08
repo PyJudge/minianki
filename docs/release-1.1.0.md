@@ -1,6 +1,4 @@
-# miniAnki 1.1.0 (CrossPoint 2.1 rc) — release notes draft
-
-Not published yet: to be released after the hardware test (see the end).
+# miniAnki 1.1.0 (CrossPoint 2.1 rc) — release notes
 
 Built on CrossPoint Reader 2.1 (release candidate, develop `3393b179`), the same base as 1.0.0.
 
