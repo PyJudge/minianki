@@ -7,7 +7,7 @@ to find guidance for changed decisions, then read only the relevant sections.
 Skill descriptions identify procedures, not an obligation to load every keyword
 match. Reuse instructions already in context. Firmware handoff is the only fixed
 multi-skill bundle; load it after implementation and main-agent self-review.
-Read-only inquiries and reviewers do not run implementation handoff.
+Inquiries and reviewers do not run implementation handoff.
 
 `CLAUDE.md` links to the root guide. Each skill lives in a directory containing
 `SKILL.md`, with a matching frontmatter `name`. Descriptions identify when an
@@ -30,7 +30,7 @@ home rather than restoring `.skills/` or duplicating the root policy.
 
 ## Mandatory firmware review
 
-`firmware-handoff` dispatches four independent read-only axes:
+`firmware-handoff` dispatches four independent review axes (each confirms its findings by running code):
 
 - `review-correctness`
 - `review-architecture`

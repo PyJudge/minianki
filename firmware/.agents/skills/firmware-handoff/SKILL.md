@@ -1,6 +1,6 @@
 ---
 name: firmware-handoff
-description: Final checks and human handoff for completed firmware/build changes. Use after implementation and self-review; excludes read-only audits and reviewer tasks.
+description: Final checks and human handoff for completed firmware/build changes. Use after implementation and the implementer's self-review; excludes audits and reviewer tasks.
 ---
 
 # Firmware handoff
@@ -24,7 +24,7 @@ and checks run or unavailable checks with their reasons are recorded.
 
 ## 2. Dispatch the initial reviews
 
-Launch a separate independent read-only subagent for each axis, reserving a slot
+Launch a separate independent subagent for each axis, reserving a slot
 for the main agent. Never substitute the main agent for a reviewer:
 
 - [review-correctness](../review-correctness/SKILL.md)
@@ -37,8 +37,10 @@ requirement and constraints, repository path, comparison base, pinned diff and
 revision, review axis, and main-agent check results/log paths. Supply necessary
 human discussion without the main agent's analysis or verdict. Include this
 scope in every reviewer task:
-"Inspect code, diffs, history, and recorded checks only. No file writes, tests,
-builds, or new diagnostics; request needed checks from the main agent."
+"Confirm every finding by running real code or data (tests, simulator, builds,
+scratch scripts) in your own scratch copy, never in the candidate's worktree. Report
+only findings shown that way, each with its reproduction; settle every suspicion by
+running it. Do not edit the candidate, commit, or publish."
 Reviewers read relevant rule sections and do not run handoff or publish.
 
 Keep the candidate unchanged while reviews run. Collect all four results before

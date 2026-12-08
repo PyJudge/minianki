@@ -1,13 +1,14 @@
 ---
 name: review-i18n-docs
-description: Read-only firmware-handoff review of tr(), English source strings, generated-file workflow, and user documentation for visible changes.
+description: firmware-handoff review of tr(), English source strings, generated-file workflow, and user documentation for visible changes.
 ---
 
 # English strings and user documentation review
 
-Review the pinned firmware change. Inspect code and recorded checks only:
-no file writes, tests, builds, or new diagnostics. Request needed checks from
-the main agent.
+Review the pinned firmware change. Confirm every finding by running real code or data (tests, the simulator, a
+build, or a scratch script) in your own scratch copy, never in the candidate's
+worktree. Report only findings shown that way, each with its reproduction; settle
+every suspicion by running it, either way. Do not edit the candidate, commit, or publish.
 
 Check:
 

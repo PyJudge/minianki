@@ -1,13 +1,15 @@
 ---
 name: review-architecture
-description: "Read-only architecture audit of the current logical diff at firmware handoff: assess its long-term shape."
+description: "architecture audit of the current logical diff at firmware handoff: assess its long-term shape."
 ---
 
 # Architecture review
 
 Assume the change can work. Review its shape, not correctness, style, security, or performance.
-Inspect code and recorded checks only: no file writes, tests, builds, or new
-diagnostics. Request needed checks from the main agent.
+Confirm every finding by running real code or data (tests, the simulator, a
+build, or a scratch script) in your own scratch copy, never in the candidate's
+worktree. Report only findings shown that way, each with its reproduction; settle
+every suspicion by running it, either way. Do not edit the candidate, commit, or publish.
 
 ## Process
 
